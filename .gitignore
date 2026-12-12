@@ -61,3 +61,8 @@ dist/
 *.log
 .localforge/
 .env
+
+# SQLite WAL side files
+*.db-shm
+*.db-wal
+*.db-journal

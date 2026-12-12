@@ -9,14 +9,18 @@
      ```powershell
      ollama serve
      ```
-   - Pull recommended model:
+   - Pull a model that fits your GPU (see the [Performance Guide](performance.md)):
+     ```powershell
+     # 4 GB VRAM: fully GPU-resident, ~70 tok/s
+     ollama pull qwen2.5-coder:3b
+     ```
+     For 6-8 GB VRAM use a 7B model:
      ```powershell
      ollama pull qwen2.5-coder:7b
      ```
-     Or for lower memory usage:
-     ```powershell
-     ollama pull qwen3:4b
-     ```
+   - Apply the one-time Ollama tuning (`OLLAMA_FLASH_ATTENTION=1`,
+     `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_MAX_LOADED_MODELS=1`,
+     `OLLAMA_CONTEXT_LENGTH=4096`) described in [performance.md](performance.md#3-server-side-ollama-settings-biggest-single-win).
 
 ## Backend Installation
 1. Navigate to the backend directory:

@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import httpx
@@ -34,6 +35,7 @@ class OllamaClient:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
         self.base_url = self.settings.ollama_base_url.rstrip("/")
+        self._client: httpx.AsyncClient | None = None
 
     @property
     def timeout(self) -> float:
@@ -41,7 +43,86 @@ class OllamaClient:
         return self.settings.request_timeout_seconds
 
     def _get_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout)
+        """Return a pooled, reused AsyncClient.
+
+        Creating a client per request paid connection setup on every stream and
+        leaked sockets when several agent iterations overlapped.
+        """
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout)
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the pooled HTTP client (called on backend shutdown)."""
+        if self._client is not None and not self._client.is_closed:
+            with suppress(RuntimeError):
+                await self._client.aclose()
+        self._client = None
+
+    @asynccontextmanager
+    async def _client_cm(self) -> AsyncIterator[httpx.AsyncClient]:
+        """Yield the pooled client without closing it at the end of the request."""
+        yield self._get_client()
+
+    def build_chat_payload(
+        self,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        temperature: float = 0.2,
+        num_predict: int | None = None,
+        json_format: bool = False,
+        stream: bool = True,
+    ) -> dict[str, Any]:
+        """Build the /api/chat payload shared by streaming and one-shot calls."""
+        target_model = model or self.settings.active_model
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "stream": stream,
+            "keep_alive": self.settings.keep_alive,
+            "options": self.settings.ollama_options(temperature=temperature, num_predict=num_predict),
+        }
+        # Disabling hidden reasoning on qwen3/deepseek-r1 cuts hundreds of
+        # useless tokens per turn without hurting code quality.
+        think = self.settings.thinking_flag_for(target_model)
+        if think is not None:
+            payload["think"] = think
+        if json_format:
+            payload["format"] = "json"
+        return payload
+
+    async def get_model_capabilities(self, model: str) -> list[str] | None:
+        """Return Ollama's declared capabilities for a model (completion, tools, thinking, ...)."""
+        try:
+            async with self._client_cm() as client:
+                response = await client.post("/api/show", json={"model": model}, timeout=10.0)
+                if response.status_code != 200:
+                    return None
+                data = response.json()
+                capabilities = data.get("capabilities")
+                return list(capabilities) if isinstance(capabilities, list) else None
+        except Exception as exc:
+            logger.debug("Could not read capabilities for %s: %s", model, exc)
+            return None
+
+    async def preload_model(self, model: str) -> bool:
+        """Warm a model into VRAM so the first real request doesn't pay load time."""
+        try:
+            client = self._get_client()
+            response = await client.post(
+                "/api/generate",
+                json={
+                    "model": model,
+                    "prompt": "",
+                    "keep_alive": self.settings.keep_alive,
+                    "options": {"num_ctx": self.settings.context_window},
+                },
+                timeout=180.0,
+            )
+            return response.status_code == 200
+        except Exception as exc:
+            logger.debug("Model preload skipped for %s: %s", model, exc)
+            return False
 
     async def check_health(self) -> tuple[bool, str | None, str | None]:
         """
@@ -51,7 +132,7 @@ class OllamaClient:
             Tuple of (connected: bool, version: Optional[str], error: Optional[str])
         """
         try:
-            async with self._get_client() as client:
+            async with self._client_cm() as client:
                 response = await client.get("/api/version", timeout=3.0)
                 if response.status_code == 200:
                     data = response.json()
@@ -71,7 +152,7 @@ class OllamaClient:
         Fetch the list of all models currently installed locally in Ollama.
         """
         try:
-            async with self._get_client() as client:
+            async with self._client_cm() as client:
                 response = await client.get("/api/tags", timeout=5.0)
                 if response.status_code != 200:
                     logger.error("Failed to list models. HTTP %s: %s", response.status_code, response.text)
@@ -151,21 +232,15 @@ class OllamaClient:
             Token strings as they arrive.
         """
         target_model = model or self.settings.active_model
-        payload = {
-            "model": target_model,
-            "messages": messages,
-            "stream": True,
-            "options": {
-                "temperature": temperature,
-                "num_ctx": self.settings.context_window,
-                "repeat_penalty": 1.15,
-                "repeat_last_n": 64,
-                "top_p": 0.9,
-            },
-        }
+        payload = self.build_chat_payload(
+            messages,
+            model=target_model,
+            temperature=temperature,
+            num_predict=self.settings.num_predict_chat,
+        )
 
         try:
-            async with self._get_client() as client:
+            async with self._client_cm() as client:
                 async with client.stream("POST", "/api/chat", json=payload, timeout=self.timeout) as response:
                     if response.status_code != 200:
                         error_body = await response.aread()
@@ -228,6 +303,75 @@ class OllamaClient:
         except httpx.TimeoutException as exc:
             raise OllamaTimeoutError(f"Ollama request timed out after {self.timeout}s") from exc
 
+    async def chat_stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        model: str | None = None,
+        temperature: float = 0.2,
+        cancel_event: asyncio.Event | None = None,
+        tool_calls_out: list[dict[str, Any]] | None = None,
+        num_predict: int | None = None,
+    ) -> AsyncIterator[str]:
+        """
+        Stream a chat completion with native function-calling tools.
+
+        Content tokens are yielded as they arrive; any tool calls emitted by the
+        model are appended to `tool_calls_out` so the caller can execute them and
+        continue the conversation.
+        """
+        target_model = model or self.settings.active_model
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": self.settings.keep_alive,
+            "options": self.settings.ollama_options(
+                temperature=temperature,
+                num_predict=num_predict or self.settings.num_predict_agent,
+            ),
+        }
+        if tools:
+            payload["tools"] = tools
+
+        think = self.settings.thinking_flag_for(target_model)
+        if think is not None:
+            payload["think"] = think
+
+        try:
+            async with self._client_cm() as client:
+                async with client.stream("POST", "/api/chat", json=payload, timeout=self.timeout) as response:
+                    if response.status_code != 200:
+                        body = (await response.aread()).decode("utf-8", errors="replace")
+                        raise OllamaClientError(f"Ollama returned HTTP {response.status_code}: {body}")
+
+                    async for line in response.aiter_lines():
+                        if cancel_event and cancel_event.is_set():
+                            break
+                        if not line or not line.strip():
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+
+                        message = chunk.get("message") or {}
+                        content = message.get("content") or ""
+                        if content:
+                            yield content
+
+                        calls = message.get("tool_calls") or []
+                        if calls and tool_calls_out is not None:
+                            tool_calls_out.extend(calls)
+
+                        if chunk.get("done", False):
+                            break
+
+        except httpx.ConnectError as exc:
+            raise OllamaConnectionError(f"Cannot connect to Ollama at {self.base_url}") from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaTimeoutError(f"Ollama request timed out after {self.timeout}s") from exc
+
     async def chat_complete(
         self,
         messages: list[dict[str, str]],
@@ -236,6 +380,7 @@ class OllamaClient:
         json_format: bool = False,
         cancel_event: asyncio.Event | None = None,
         on_token: Callable[[str], Awaitable[None]] | None = None,
+        num_predict: int | None = None,
     ) -> str:
         """
         Execute chat generation with progressive token streaming.
@@ -243,25 +388,19 @@ class OllamaClient:
         and feeds real-time thinking tokens to on_token callback.
         """
         target_model = model or self.settings.active_model
-        payload: dict[str, Any] = {
-            "model": target_model,
-            "messages": messages,
-            "stream": True,
-            "options": {
-                "temperature": temperature,
-                "num_ctx": self.settings.context_window,
-                "repeat_penalty": 1.15,
-                "repeat_last_n": 64,
-                "top_p": 0.9,
-            },
-        }
-        if json_format:
-            payload["format"] = "json"
+        payload = self.build_chat_payload(
+            messages,
+            model=target_model,
+            temperature=temperature,
+            num_predict=self.settings.num_predict_agent if num_predict is None else num_predict,
+            json_format=json_format,
+            stream=True,
+        )
 
         try:
             if cancel_event and cancel_event.is_set():
                 return ""
-            async with self._get_client() as client:
+            async with self._client_cm() as client:
                 async with client.stream("POST", "/api/chat", json=payload, timeout=self.timeout) as response:
                     if response.status_code != 200:
                         error_body = await response.aread()

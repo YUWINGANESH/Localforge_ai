@@ -1,6 +1,6 @@
 """Schemas for autonomous agent planning, ReAct turns, and completion reports."""
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -54,4 +54,7 @@ class AgentRunRequest(BaseModel):
     model: str | None = Field(None, description="Optional model override")
     max_iterations: int = Field(16, ge=1, le=25, description="Maximum bounded ReAct loop steps")
     max_repair_attempts: int = Field(4, ge=0, le=6, description="Maximum autonomous debug/repair loops")
-    auto_approve: bool = Field(False, description="Skip interactive approval (testing only)")
+    auto_approve: bool = Field(False, description="Skip interactive approval (testing/turbo alias)")
+    approval_mode: Literal["manual", "auto", "turbo"] | None = Field(
+        None, description="Approval policy: manual | auto | turbo"
+    )

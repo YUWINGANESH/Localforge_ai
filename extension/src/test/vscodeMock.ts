@@ -78,10 +78,12 @@ class MockUri {
 export const vscodeMock = {
     EventEmitter: MockEventEmitter,
     Uri: MockUri,
+    ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     workspace: {
         workspaceFolders: [{ uri: MockUri.file('c:/dev2') }],
         getConfiguration: (_section: string) => ({
             get: <T>(_key: string, defaultValue: T): T => defaultValue,
+            update: async () => {},
         }),
         registerTextDocumentContentProvider: (scheme: string, provider: any) => {
             mockState.textDocumentProviders.set(scheme, provider);

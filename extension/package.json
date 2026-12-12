@@ -1,8 +1,8 @@
 {
   "name": "localforge-ai",
-  "displayName": "LocalForge-AI 2.0",
-  "description": "Local-First Autonomous AI Coding Agent for VS Code powered by Ollama",
-  "version": "2.0.0",
+  "displayName": "LocalForge-AI 3.0",
+  "description": "Autonomous Cloud & /swarm Multi-Agent Coding Assistant for VS Code",
+  "version": "3.0.0",
   "publisher": "localforge",
   "engines": {
     "vscode": "^1.90.0"
@@ -43,7 +43,7 @@
       },
       {
         "command": "localforge.refreshModels",
-        "title": "LocalForge: Refresh Ollama Models",
+        "title": "LocalForge: Refresh Models",
         "category": "LocalForge-AI"
       },
       {
@@ -58,17 +58,51 @@
         "localforge.backendUrl": {
           "type": "string",
           "default": "http://127.0.0.1:8765",
-          "description": "URL of the local LocalForge-AI Python backend"
+          "description": "URL of the LocalForge-AI Python backend"
+        },
+        "localforge.activeProvider": {
+          "type": "string",
+          "default": "deepseek",
+          "enum": ["deepseek", "gemini", "openai", "anthropic", "openrouter", "ollama"],
+          "description": "Primary LLM provider for chat, tool loop, and /swarm"
+        },
+        "localforge.defaultModel": {
+          "type": "string",
+          "default": "deepseek-chat",
+          "description": "Default model name for chat and autonomous agents"
+        },
+        "localforge.coordinatorModel": {
+          "type": "string",
+          "default": "",
+          "description": "Optional model override for the /swarm coordinator (e.g. deepseek-reasoner or gemini:gemini-2.5-pro)"
+        },
+        "localforge.workerModel": {
+          "type": "string",
+          "default": "",
+          "description": "Optional model override for parallel /swarm workers"
+        },
+        "localforge.verifierModel": {
+          "type": "string",
+          "default": "",
+          "description": "Optional model override for /swarm verifier agents"
+        },
+        "localforge.swarmMaxConcurrentWorkers": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 12,
+          "description": "Maximum parallel /swarm workers executing concurrently"
+        },
+        "localforge.swarmDefaultWorkspaceMode": {
+          "type": "string",
+          "default": "branch",
+          "enum": ["branch", "share", "inherit"],
+          "description": "Default workspace isolation mode for editing swarm workers"
         },
         "localforge.ollamaUrl": {
           "type": "string",
           "default": "http://127.0.0.1:11434",
-          "description": "URL of the local Ollama inference server"
-        },
-        "localforge.defaultModel": {
-          "type": "string",
-          "default": "qwen2.5-coder:7b",
-          "description": "Default local model name for code generation"
+          "description": "URL of the optional local Ollama inference server"
         },
         "localforge.contextWindow": {
           "type": "number",
@@ -82,7 +116,7 @@
           "default": 16,
           "minimum": 4,
           "maximum": 64,
-          "description": "Maximum ReAct reasoning iterations per agent task"
+          "description": "Maximum reasoning iterations per agent task"
         },
         "localforge.maxRepairAttempts": {
           "type": "number",
@@ -91,29 +125,59 @@
           "maximum": 10,
           "description": "Maximum self-repair attempts when tests fail"
         },
+        "localforge.approvalMode": {
+          "type": "string",
+          "default": "auto",
+          "enum": ["manual", "auto", "turbo"],
+          "description": "Execution approval mode: manual (ask before edits/commands), auto (safe ops run, risky ask), turbo (always proceed inside workspace)"
+        },
         "localforge.autoApprove": {
           "type": "boolean",
           "default": false,
-          "description": "Automatically approve all file operations without user confirmation (use with caution)"
+          "description": "Legacy alias for Turbo mode (prefer localforge.approvalMode)"
         },
         "localforge.requestTimeout": {
           "type": "number",
           "default": 300,
           "minimum": 10,
           "maximum": 600,
-          "description": "Ollama request timeout in seconds"
+          "description": "LLM request timeout in seconds"
         },
         "localforge.maxObservationChars": {
           "type": "number",
-          "default": 1800,
+          "default": 3600,
           "minimum": 500,
-          "maximum": 8000,
+          "maximum": 16000,
           "description": "Maximum characters of tool output fed back to the agent per step"
+        },
+        "localforge.numPredict": {
+          "type": "number",
+          "default": 1024,
+          "minimum": 64,
+          "maximum": 8192,
+          "description": "Maximum tokens generated per chat reply"
+        },
+        "localforge.disableThinking": {
+          "type": "boolean",
+          "default": true,
+          "description": "Send think=false to local Ollama reasoning models"
+        },
+        "localforge.keepAlive": {
+          "type": "string",
+          "default": "30m",
+          "description": "How long Ollama keeps a local model resident in memory"
+        },
+        "localforge.numThread": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 64,
+          "description": "CPU threads used for Ollama offloaded layers"
         },
         "localforge.streamingEnabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable token streaming for chat responses"
+          "description": "Enable token streaming for responses"
         }
       }
     }

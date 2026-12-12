@@ -14,6 +14,7 @@ from app.schemas.approval import (
     ResolveApprovalRequest,
 )
 from app.schemas.chat import (
+    AssistantRequest,
     ChatHistoryResponse,
     ChatMessage,
     ChatRequest,
@@ -33,7 +34,13 @@ from app.schemas.context import (
     SearchResponse,
 )
 from app.schemas.health import HealthResponse, OllamaStatus
-from app.schemas.models import ModelInfo, ModelListResponse, SetActiveModelRequest
+from app.schemas.models import (
+    ModelInfo,
+    ModelListResponse,
+    ModelRecommendation,
+    ModelRecommendationsResponse,
+    SetActiveModelRequest,
+)
 
 __all__ = [
     "AgentPhase",
@@ -50,12 +57,15 @@ __all__ = [
     "OllamaStatus",
     "ModelInfo",
     "ModelListResponse",
+    "ModelRecommendation",
+    "ModelRecommendationsResponse",
     "SetActiveModelRequest",
     "ChatMessage",
     "ChatRequest",
     "StopChatRequest",
     "ChatSession",
     "ChatHistoryResponse",
+    "AssistantRequest",
     "DependencyInfo",
     "ProjectSummary",
     "SearchMatch",

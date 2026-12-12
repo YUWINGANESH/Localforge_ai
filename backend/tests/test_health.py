@@ -18,7 +18,7 @@ async def test_root_endpoint():
         data = response.json()
         assert data["name"] == "LocalForge-AI"
         assert data["status"] == "online"
-        assert data["version"] == "2.0.0"
+        assert data["version"] == "3.0.0"
 
 
 @pytest.mark.asyncio

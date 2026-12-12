@@ -1,5 +1,6 @@
 """Pydantic schemas for chat sessions, streaming tokens, and history."""
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -38,3 +39,15 @@ class ChatHistoryResponse(BaseModel):
     session_id: str
     messages: list[ChatMessage]
     total_count: int
+
+
+class AssistantRequest(BaseModel):
+    """Unified request: the model decides whether to answer or act."""
+    session_id: str = Field("default", description="Conversation session ID")
+    message: str = Field(..., min_length=1, description="User prompt or instruction")
+    model: str | None = Field(None, description="Optional model override")
+    max_iterations: int = Field(16, ge=1, le=64, description="Maximum tool-calling steps per turn")
+    auto_approve: bool = Field(False, description="Skip interactive approval (testing/turbo alias)")
+    approval_mode: Literal["manual", "auto", "turbo"] | None = Field(
+        None, description="Approval policy: manual | auto | turbo"
+    )

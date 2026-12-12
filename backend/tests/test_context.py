@@ -122,3 +122,17 @@ async def test_context_api_endpoints():
         )
         assert build_res.status_code == 200
         assert "main.py" in build_res.json()["context_text"]
+
+def test_project_summary_cache_and_invalidation():
+    """Verify summaries are reused within TTL and dropped after mutations."""
+    from app.context.scanner import get_cached_project_summary, invalidate_workspace_cache
+
+    invalidate_workspace_cache(WORKSPACE_PATH)
+    first = get_cached_project_summary(WORKSPACE_PATH, ttl_seconds=60)
+    second = get_cached_project_summary(WORKSPACE_PATH, ttl_seconds=60)
+    assert second is first
+
+    invalidate_workspace_cache(WORKSPACE_PATH)
+    third = get_cached_project_summary(WORKSPACE_PATH, ttl_seconds=60)
+    assert third is not first
+    assert third.total_files_scanned == first.total_files_scanned

@@ -9,6 +9,7 @@ from typing import Any
 from app.config.settings import Settings, get_settings
 from app.context.context_builder import CompactContextBuilder
 from app.llm.ollama_client import OllamaClient, get_ollama_client
+from app.llm.router import LLMRouter
 from app.memory.project_memory import MemoryService, get_memory_service
 from app.orchestrator.parser import extract_live_thought, parse_step_decision, parse_task_plan
 from app.schemas.agent import (
@@ -18,6 +19,7 @@ from app.schemas.agent import (
 )
 from app.schemas.approval import ApprovalRequest
 from app.security.approval_manager import ApprovalManager, get_approval_manager
+from app.security.approval_policy import ApprovalMode, resolve_approval_mode
 from app.tools.error_inspector import inspect_error_trace
 from app.tools.registry import ToolRegistry, ToolResult
 
@@ -44,20 +46,29 @@ class AgentOrchestrator:
         settings: Settings | None = None,
         memory_service: MemoryService | None = None,
         auto_approve: bool = False,
+        approval_mode: ApprovalMode | None = None,
     ):
         self.workspace_root = workspace_root.resolve()
         self.ollama = ollama_client or get_ollama_client()
-        self.approval_manager = approval_manager or get_approval_manager()
         self.settings = settings or get_settings()
+        self.llm = LLMRouter(settings=self.settings, ollama_client=self.ollama)
+        self.approval_manager = approval_manager or get_approval_manager()
         self.memory_service = memory_service or get_memory_service()
-        self.auto_approve = auto_approve
+        self.approval_mode = resolve_approval_mode(
+            approval_mode, auto_approve=auto_approve, fallback_mode="manual"
+        )
+        self.auto_approve = self.approval_mode == "turbo"
 
         self.registry = ToolRegistry(
             workspace_root=self.workspace_root,
             approval_manager=self.approval_manager,
-            auto_approve=self.auto_approve,
+            auto_approve=auto_approve,
+            approval_mode=self.approval_mode,
         )
-        self.context_builder = CompactContextBuilder(self.workspace_root)
+        self.context_builder = CompactContextBuilder(
+            self.workspace_root,
+            cache_ttl_seconds=self.settings.workspace_scan_cache_seconds,
+        )
 
     async def run_task_stream(
         self,
@@ -71,7 +82,7 @@ class AgentOrchestrator:
         """
         Execute autonomous coding task and stream SSE progress, plans, approvals, and reports.
         """
-        target_model = model or self.settings.active_model
+        _, target_model = self.llm.resolve_target(model=model)
         task_id = self.memory_service.start_task(session_id, str(self.workspace_root), prompt)
 
         # Track real verified outcomes for final report integrity
@@ -99,7 +110,11 @@ class AgentOrchestrator:
                 "phase": AgentPhase.UNDERSTAND.value,
                 "message": "Scanning workspace and analyzing codebase context...",
             })
-            compact_ctx = self.context_builder.build_context(prompt, max_tokens=1200)
+            compact_ctx = await asyncio.to_thread(
+                self.context_builder.build_context,
+                prompt,
+                self.settings.agent_context_tokens,
+            )
             if compact_ctx.project_summary:
                 self.memory_service.sync_project_summary(compact_ctx.project_summary)
             proj_mem_snippet = self.memory_service.get_compact_prompt_memory(str(self.workspace_root))
@@ -153,13 +168,14 @@ class AgentOrchestrator:
                     )
 
             plan_task = asyncio.create_task(
-                self.ollama.chat_complete(
+                self.llm.chat_complete(
                     messages=plan_messages,
                     model=target_model,
                     temperature=0.2,
                     json_format=True,
                     cancel_event=cancel_event,
                     on_token=on_plan_token,
+                    usage_scope=f"session:{session_id}",
                 )
             )
 
@@ -202,7 +218,9 @@ class AgentOrchestrator:
                 "2. Write complete, runnable code in one create_file or write_file call (never use stubs or placeholders).\n"
                 "3. Always validate changes by running tests or python files when appropriate.\n"
                 "4. Never claim tests passed unless you actually ran run_tests or run_python_file and saw exit code 0.\n"
-                "5. Output ONLY one JSON object per turn. No markdown outside JSON."
+                "5. Output ONLY one JSON object per turn. No markdown outside JSON.\n"
+                "6. When finishing a project/feature, include in report.summary and report.suggested_next_steps: "
+                "(a) What Was Built/Changed and (b) How to Run & Test This Project (exact CLI commands and URLs)."
             )
 
             conversation: list[dict[str, str]] = [
@@ -269,13 +287,14 @@ class AgentOrchestrator:
                         )
 
                 decision_task = asyncio.create_task(
-                    self.ollama.chat_complete(
+                    self.llm.chat_complete(
                         messages=trimmed_conv,
                         model=target_model,
                         temperature=0.2,
                         json_format=True,
                         cancel_event=cancel_event,
                         on_token=on_decision_token,
+                        usage_scope=f"session:{session_id}",
                     )
                 )
 
@@ -475,11 +494,12 @@ class AgentOrchestrator:
 
                 # Truncate observation safely using head+tail so error tracebacks at the end are preserved
                 raw_obs = tool_result.output if tool_result.success else (tool_result.error or tool_result.output)
-                if len(raw_obs) > MAX_OBSERVATION_CHARS:
+                obs_cap = max(400, self.settings.max_observation_chars)
+                if len(raw_obs) > obs_cap:
                     raw_obs = (
                         raw_obs[:350]
                         + "\n... [Middle output truncated] ...\n"
-                        + raw_obs[-(MAX_OBSERVATION_CHARS - 350):]
+                        + raw_obs[-(obs_cap - 350):]
                     )
 
                 yield _sse_event("tool_result", {
@@ -564,19 +584,17 @@ class AgentOrchestrator:
                     remaining_issues="Iteration limit reached before explicit final_answer.",
                 )
             else:
-                # Merge observed facts so the report never omits or fabricates real file changes
-                for f in files_created:
-                    if f not in final_report.files_created:
-                        final_report.files_created.append(f)
-                for f in files_modified:
-                    if f not in final_report.files_modified:
-                        final_report.files_modified.append(f)
-                for cmd in commands_executed:
-                    if cmd not in final_report.commands_executed:
-                        final_report.commands_executed.append(cmd)
-                if tests_performed and not final_report.tests_performed:
-                    final_report.tests_performed = tests_performed
+                # Trust only observed evidence for executed actions: small models
+                # routinely claim files, commands and test runs that never happened.
+                final_report.files_created = list(files_created)
+                final_report.files_modified = list(files_modified)
+                final_report.commands_executed = list(commands_executed)
+                if tests_performed:
+                    final_report.tests_performed = list(tests_performed)
                     final_report.test_results = last_test_result
+                else:
+                    final_report.tests_performed = []
+                    final_report.test_results = "No tests executed"
 
             self.memory_service.finish_task(task_id, status="completed")
             self.memory_service.record_completed_task(str(self.workspace_root), final_report.summary)

@@ -84,3 +84,62 @@ async def test_set_active_model():
             assert data["warning"] is None
     finally:
         app.dependency_overrides.clear()
+
+@pytest.mark.asyncio
+async def test_model_recommendations_rank_gpu_fit_first(monkeypatch):
+    """Verify recommendations classify VRAM fit and put the fastest fit first."""
+    mock_ollama = AsyncMock()
+    mock_ollama.list_models.return_value = [
+        ModelInfo(name="qwen2.5-coder:7b", size_bytes=int(4.7 * 1024**3), is_active=True),
+        ModelInfo(name="qwen2.5-coder:3b", size_bytes=int(1.9 * 1024**3)),
+        ModelInfo(name="qwen3.5:9b", size_bytes=int(6.6 * 1024**3)),
+    ]
+
+    async def fake_capabilities(name: str):
+        return ["completion", "tools"] if "coder" in name else ["completion"]
+
+    mock_ollama.get_model_capabilities = fake_capabilities
+    monkeypatch.setattr("app.api.models.detect_vram_gb", lambda: 4.0)
+    monkeypatch.setattr("app.api.models.detect_ram_gb", lambda: 16.0)
+    app.dependency_overrides[get_ollama_client] = lambda: mock_ollama
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/api/models/recommendations")
+            assert response.status_code == 200
+            data = response.json()
+
+            assert data["vram_gb"] == 4.0
+            by_name = {rec["name"]: rec for rec in data["recommendations"]}
+            assert by_name["qwen2.5-coder:3b"]["placement"] == "gpu"
+            assert by_name["qwen2.5-coder:7b"]["placement"] == "hybrid"
+            assert "CPU" in by_name["qwen2.5-coder:7b"]["reason"]
+
+            assert data["recommendations"][0]["name"] == "qwen2.5-coder:3b"
+            assert data["recommendations"][0]["recommended"] is True
+            assert data["recommendations"][0]["supports_tools"] is True
+            assert by_name["qwen3.5:9b"]["supports_tools"] is False
+            assert sum(1 for rec in data["recommendations"] if rec["recommended"]) == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_model_recommendations_offline():
+    """Verify recommendations degrade gracefully when Ollama is unreachable."""
+    mock_ollama = AsyncMock()
+    mock_ollama.list_models.side_effect = OllamaConnectionError("Connection refused")
+    app.dependency_overrides[get_ollama_client] = lambda: mock_ollama
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/api/models/recommendations")
+            assert response.status_code == 200
+            data = response.json()
+            assert data["connected"] is False
+            assert data["recommendations"] == []
+            assert "Connection refused" in data["error"]
+    finally:
+        app.dependency_overrides.clear()
