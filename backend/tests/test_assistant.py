@@ -1,7 +1,8 @@
 """Tests for the model-driven tool-calling assistant."""
+from unittest.mock import AsyncMock
+
 import pytest
 from httpx import ASGITransport, AsyncClient
-from unittest.mock import AsyncMock
 
 from app.config.settings import Settings, get_settings
 from app.llm.ollama_client import get_ollama_client
@@ -159,3 +160,51 @@ async def test_assistant_stop_endpoint():
             assert response.json()["status"] == "stopped"
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_tool_loop_emits_single_done_and_tracks_append_file(tmp_path):
+    """ToolLoop reaching max_steps must emit done exactly once and track append_file."""
+    from app.llm.base import StreamDelta, TokenUsage
+    from app.llm.router import LLMRouter
+    from app.orchestrator.tool_loop import ToolLoop
+
+    class _StepLimitRouter(LLMRouter):
+        def __init__(self, settings: Settings):
+            super().__init__(settings=settings)
+            self.step = 0
+
+        async def stream_events(self, messages, *, tools=None, model=None, provider=None, usage_scope="global", **kwargs):
+            self.step += 1
+            if tools is None:
+                yield StreamDelta(text="## What Was Built\n- app.py\n\n## How to Run This Project\n- python app.py", usage=TokenUsage(input_tokens=10, output_tokens=10))
+                return
+            if self.step == 1:
+                yield StreamDelta(
+                    tool_calls=[{"id": "tl_1", "type": "function", "function": {"name": "create_file", "arguments": {"path": "app.py", "content": "a = 1\n"}}}],
+                    usage=TokenUsage(input_tokens=10, output_tokens=10),
+                )
+                return
+            yield StreamDelta(
+                tool_calls=[{"id": "tl_2", "type": "function", "function": {"name": "append_file", "arguments": {"path": "app.py", "content": "b = 2\n"}}}],
+                usage=TokenUsage(input_tokens=10, output_tokens=10),
+            )
+
+    settings = Settings(workspace_root=str(tmp_path), active_provider="deepseek", active_model="deepseek-chat")
+    mgr = SessionManager()
+    approval_mgr = ApprovalManager()
+    registry = ToolRegistry(workspace_root=tmp_path, approval_manager=approval_mgr, approval_mode="turbo")
+    loop = ToolLoop(
+        workspace_root=tmp_path,
+        ollama_client=None,
+        registry=registry,
+        settings=settings,
+        session_manager=mgr,
+        max_steps=2,
+        llm_router=_StepLimitRouter(settings),
+    )
+
+    events = [ev async for ev in loop.run_stream("Write app.py in chunks", session_id="tl-sess")]
+    done_events = [ev for ev in events if ev.startswith("event: done\n")]
+    assert len(done_events) == 1
+    assert (tmp_path / "app.py").read_text(encoding="utf-8") == "a = 1\nb = 2\n"

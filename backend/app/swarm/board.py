@@ -78,8 +78,17 @@ def parse_refs(content: str) -> list[int]:
     return seen
 
 
+def has_incomplete_marker(content: str, sender: str = "") -> bool:
+    if sender.strip().lower() == "coordinator":
+        return False
+    lower = (content or "").lower()
+    return "[incomplete" in lower or "[error]" in lower
+
+
 def has_done_marker(content: str, sender: str = "") -> bool:
     if sender.strip().lower() == "coordinator":
+        return False
+    if has_incomplete_marker(content, sender=sender):
         return False
     return "[done]" in (content or "").lower()
 
@@ -149,17 +158,25 @@ class SwarmBoard:
         return [BoardMessage.from_dict(r) for r in rows]
 
     @staticmethod
-    def _matches(msg: BoardMessage, *, for_recipient: str | None, require_done: bool, ignore_sender: str | None) -> bool:
+    def _matches(
+        msg: BoardMessage,
+        *,
+        for_recipient: str | None,
+        require_done: bool,
+        ignore_sender: str | None,
+        wake_on_incomplete: bool = False,
+    ) -> bool:
         if ignore_sender and msg.sender == ignore_sender:
             return False
-        if require_done and not msg.is_done:
+        is_terminal_incomplete = wake_on_incomplete and has_incomplete_marker(msg.content, sender=msg.sender)
+        if require_done and not (msg.is_done or is_terminal_incomplete):
             return False
         if for_recipient:
             target = for_recipient.lower()
             if target in msg.mentions or "all" in msg.mentions:
                 return True
-            # When waiting for [done] as coordinator, accept any [done] post too
-            if require_done and msg.is_done:
+            # When waiting for [done] as coordinator, accept any [done] or terminal [incomplete]/[error] post too
+            if require_done and (msg.is_done or is_terminal_incomplete):
                 return True
             return False
         return True
@@ -172,6 +189,7 @@ class SwarmBoard:
         for_recipient: str | None = None,
         ignore_sender: str | None = None,
         require_done: bool = False,
+        wake_on_incomplete: bool = False,
         timeout: float = 60.0,
         cancel_event: asyncio.Event | None = None,
     ) -> list[BoardMessage]:
@@ -199,6 +217,7 @@ class SwarmBoard:
                             for_recipient=for_recipient,
                             require_done=require_done,
                             ignore_sender=ignore_sender,
+                            wake_on_incomplete=wake_on_incomplete,
                         )
                     ]
                     if matched:

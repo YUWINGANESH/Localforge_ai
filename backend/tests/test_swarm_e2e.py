@@ -676,4 +676,146 @@ async def test_swarm_step_limit_auto_finalizes_and_synthesizes(tmp_path: Path):
     store.close()
 
 
+class _GhostAndLoopGuardRouter(LLMRouter):
+    """Tests coordinator _json_parse_error guard + worker loop detection/early abort + [incomplete] separation."""
+
+    def __init__(self, settings: Settings):
+        super().__init__(settings=settings)
+        self.coord_step = 0
+        self.coord_histories: list[list[dict]] = []
+        self.worker_histories: list[list[dict]] = []
+        self.worker_calls = 0
+
+    async def stream_events(self, messages, *, tools=None, model=None, provider=None, usage_scope="global", **kwargs):
+        sys_msg = str(messages[0].get("content") or "")
+        usage = TokenUsage(input_tokens=40, output_tokens=15, cost_usd=0.0001)
+
+        if "Coordinator of a LocalForge-AI 3.0" in sys_msg:
+            self.coord_step += 1
+            self.coord_histories.append([dict(m) for m in messages])
+            if self.coord_step == 1:
+                # Emit truncated swarm_add with _json_parse_error -> MUST NOT spawn ghost 'worker'
+                yield StreamDelta(
+                    tool_calls=[
+                        {
+                            "id": "bad_add",
+                            "type": "function",
+                            "function": {
+                                "name": "swarm_add",
+                                "arguments": {"_json_parse_error": "Tool call 'swarm_add' arguments were truncated."},
+                            },
+                        }
+                    ],
+                    finish_reason="length",
+                    usage=usage,
+                )
+                return
+            if self.coord_step == 2:
+                yield StreamDelta(
+                    tool_calls=[
+                        {
+                            "id": "good_add",
+                            "type": "function",
+                            "function": {
+                                "name": "swarm_add",
+                                "arguments": {"name": "looper", "role": "Engineer", "brief": "Update target.py", "workspace": "inherit"},
+                            },
+                        },
+                        {"id": "wait_1", "type": "function", "function": {"name": "swarm_wait", "arguments": {"require_done": True, "timeout": 10}}},
+                    ],
+                    usage=usage,
+                )
+                return
+            if self.coord_step == 3:
+                yield StreamDelta(
+                    tool_calls=[{"id": "kill_1", "type": "function", "function": {"name": "swarm_kill", "arguments": {"name": "looper"}}}],
+                    usage=usage,
+                )
+                return
+            yield StreamDelta(text="Handled parse error and aborted stuck worker cleanly.", usage=usage)
+            return
+
+        # Worker 'looper': turn 1 truncated JSON create_file, turns 2..6 identical failing edit_file
+        self.worker_calls += 1
+        self.worker_histories.append([dict(m) for m in messages])
+        if self.worker_calls == 1:
+            yield StreamDelta(
+                tool_calls=[
+                    {
+                        "id": "w_trunc",
+                        "type": "function",
+                        "function": {
+                            "name": "create_file",
+                            "arguments": {"_json_parse_error": "Tool call 'create_file' (target='target.py') arguments were truncated."},
+                        },
+                    }
+                ],
+                finish_reason="length",
+                usage=usage,
+            )
+            return
+
+        # Repeat identical failing edit_file -> loop detection must block and abort well before 20 steps
+        yield StreamDelta(
+            tool_calls=[
+                {
+                    "id": f"w_loop_{self.worker_calls}",
+                    "type": "function",
+                    "function": {
+                        "name": "edit_file",
+                        "arguments": {"path": "missing.py", "target": "x = 1", "replacement": "x = 2"},
+                    },
+                }
+            ],
+            usage=usage,
+        )
+
+
+@pytest.mark.asyncio
+async def test_swarm_guards_ghost_workers_history_and_worker_retry_loops(tmp_path: Path):
+    settings = Settings(workspace_root=str(tmp_path), active_provider="deepseek", active_model="deepseek-chat")
+    store = SQLiteStore(tmp_path / "guards.db")
+    board = SwarmBoard(store)
+    router = _GhostAndLoopGuardRouter(settings)
+    mgr = ApprovalManager()
+    session_mgr = SessionManager(store=store)
+    coord = SwarmCoordinator(
+        workspace_root=tmp_path,
+        llm_router=router,
+        settings=settings,
+        store=store,
+        board=board,
+        approval_manager=mgr,
+        session_manager=session_mgr,
+        approval_mode="turbo",
+        max_coordinator_steps=8,
+        max_worker_steps=20,
+    )
+
+    events = [ev async for ev in coord.run_stream("Test guards", session_id="s_guard", swarm_id="sw_guard")]
+    assert any("event: done" in e for e in events)
+
+    # 1. No ghost 'worker' member was spawned from _json_parse_error
+    members = {m["name"]: m for m in store.get_swarm_members("sw_guard")}
+    assert "worker" not in members
+    assert set(members.keys()) == {"coordinator", "looper"}
+
+    # 2. Neither coordinator nor worker history fed _json_parse_error back into tool_calls
+    for msg in router.coord_histories[1]:
+        assert "_json_parse_error" not in json.dumps(msg.get("tool_calls") or [])
+    for msg in router.worker_histories[1]:
+        assert "_json_parse_error" not in json.dumps(msg.get("tool_calls") or [])
+    assert any("finish_reason='length'" in str(m.get("content") or "") for m in router.coord_histories[1] if m.get("role") == "user")
+
+    # 3. Worker aborted early (<< 20 steps) and posted [incomplete] with is_done=False
+    assert router.worker_calls <= 6
+    logs_looper = store.get_swarm_logs("sw_guard", member_name="looper")
+    assert any(entry["event_type"] == "loop_abort" for entry in logs_looper)
+    board_msgs = store.read_swarm_board("sw_guard")
+    inc_msgs = [m for m in board_msgs if m["sender"] == "looper" and "[incomplete]" in m["content"]]
+    assert len(inc_msgs) == 1
+    assert inc_msgs[0]["is_done"] is False
+    store.close()
+
+
 

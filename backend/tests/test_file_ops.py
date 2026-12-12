@@ -204,3 +204,37 @@ async def test_approvals_api_endpoints(tmp_path: Path):
             assert sec_res.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_append_file_chunked_writes_and_registry(tmp_path: Path):
+    """Verify append_file supports chunked file creation/appending with approval gating and registry integration."""
+    from app.tools.registry import ToolRegistry
+
+    mgr = ApprovalManager()
+    tools = FileTools(workspace_root=tmp_path, approval_manager=mgr)
+
+    # Appending to a missing file creates it after approval
+    res1 = await tools.append_file(path="big/app.tsx", content="import React from 'react';\n", require_approval=True)
+    assert res1.success is True
+    assert res1.approval_required is True
+    await mgr.resolve(res1.approval_request.id, approved=True)
+
+    # Appending empty content fails cleanly
+    empty_res = await tools.append_file(path="big/app.tsx", content="", require_approval=False)
+    assert empty_res.success is False
+    assert "cannot be empty" in empty_res.message
+
+    # Append second chunk via ToolRegistry in auto mode
+    registry = ToolRegistry(workspace_root=tmp_path, approval_manager=mgr, approval_mode="auto")
+    tool_names = {t["function"]["name"] for t in registry.get_ollama_tools()}
+    assert "append_file" in tool_names
+
+    res2 = await registry.execute_tool(
+        "append_file",
+        {"path": "big/app.tsx", "content": "export function App() {\n  return <div />;\n}\n"},
+    )
+    assert res2.success is True
+    assert "Successfully appended" in res2.output
+    final_text = (tmp_path / "big" / "app.tsx").read_text(encoding="utf-8")
+    assert final_text == "import React from 'react';\nexport function App() {\n  return <div />;\n}\n"

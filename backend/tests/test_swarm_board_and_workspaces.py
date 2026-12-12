@@ -170,4 +170,43 @@ def test_approval_policy_manual_auto_turbo():
     assert should_require_approval("turbo", OperationType.INSTALL_DEPENDENCY, tool_name="install_dependencies") is False
 
 
+@pytest.mark.asyncio
+async def test_swarm_board_separates_incomplete_from_done(tmp_path: Path):
+    db_path = tmp_path / "board_inc.db"
+    store = SQLiteStore(db_path)
+    store.create_swarm("sw_inc", "sess_inc", "Incomplete Test", "Goal", str(tmp_path), "deepseek:deepseek-chat")
+    board = SwarmBoard(store)
+
+    strict_waiter = asyncio.create_task(
+        board.wait_for_messages("sw_inc", since_seq=0, require_done=True, ignore_sender="coordinator", timeout=0.4)
+    )
+    coord_waiter = asyncio.create_task(
+        board.wait_for_messages(
+            "sw_inc",
+            since_seq=0,
+            require_done=True,
+            wake_on_incomplete=True,
+            ignore_sender="coordinator",
+            timeout=1.5,
+        )
+    )
+    await asyncio.sleep(0.05)
+
+    # Even if [done] is paired with [incomplete], is_done must be False
+    m_inc = await board.post_message("sw_inc", "worker-1", "@coordinator [incomplete] Step limit reached")
+    assert m_inc.is_done is False
+
+    m_mixed = await board.post_message("sw_inc", "worker-2", "@coordinator [done] [INCOMPLETE - aborted]")
+    assert m_mixed.is_done is False
+
+    woken_coord = await asyncio.wait_for(coord_waiter, timeout=1.0)
+    assert len(woken_coord) >= 1
+    assert woken_coord[0].is_done is False
+
+    # Strict require_done=True without wake_on_incomplete must NOT wake on [incomplete]
+    woken_strict = await strict_waiter
+    assert woken_strict == []
+    store.close()
+
+
 

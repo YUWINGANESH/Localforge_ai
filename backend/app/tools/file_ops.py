@@ -86,6 +86,63 @@ class FileTools:
             diff=diff_text,
         )
 
+    async def _commit_file_content(
+        self,
+        *,
+        resolved: Path,
+        rel_path: str,
+        original_content: str,
+        proposed_content: str,
+        op_type: OperationType,
+        description: str,
+        success_message: str,
+        pending_message: str,
+        require_approval: bool,
+    ) -> FileOperationResult:
+        """Apply or approval-gate a file write/create/append operation."""
+        diff_text, additions, deletions = generate_unified_diff(original_content, proposed_content, rel_path)
+
+        async def _execute() -> FileOperationResult:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            resolved.write_text(proposed_content, encoding="utf-8")
+            invalidate_workspace_cache(self.workspace_root)
+            logger.info("%s: %s", op_type.value, rel_path)
+            return FileOperationResult(
+                success=True,
+                operation=op_type,
+                file_path=str(resolved),
+                relative_path=rel_path,
+                message=success_message,
+                diff=diff_text,
+            )
+
+        if not require_approval:
+            return await _execute()
+
+        req = self.approval_manager.create_request(
+            operation=op_type,
+            description=description,
+            file_path=str(resolved),
+            relative_path=rel_path,
+            diff=diff_text,
+            original_content=original_content,
+            proposed_content=proposed_content,
+            additions=additions,
+            deletions=deletions,
+            execution_callback=_execute,
+        )
+
+        return FileOperationResult(
+            success=True,
+            operation=op_type,
+            file_path=str(resolved),
+            relative_path=rel_path,
+            message=pending_message,
+            approval_required=True,
+            approval_request=req,
+            diff=diff_text,
+        )
+
     async def write_file(
         self,
         path: str,
@@ -110,8 +167,6 @@ class FileTools:
             original_content = resolved.read_text(encoding="utf-8", errors="replace")
 
         op_type = OperationType.EDIT_FILE if resolved.exists() else OperationType.CREATE_FILE
-        diff_text, additions, deletions = generate_unified_diff(original_content, content, rel_path)
-
         if original_content == content and resolved.exists():
             return FileOperationResult(
                 success=True,
@@ -122,45 +177,66 @@ class FileTools:
                 diff="",
             )
 
-        async def _execute_write() -> FileOperationResult:
-            resolved.parent.mkdir(parents=True, exist_ok=True)
-            resolved.write_text(content, encoding="utf-8")
-            invalidate_workspace_cache(self.workspace_root)
-            logger.info("Wrote file: %s", rel_path)
+        return await self._commit_file_content(
+            resolved=resolved,
+            rel_path=rel_path,
+            original_content=original_content,
+            proposed_content=content,
+            op_type=op_type,
+            description=description or f"{'Modify' if resolved.exists() else 'Create'} '{rel_path}'",
+            success_message=f"Successfully wrote '{rel_path}'.",
+            pending_message="File modification pending user approval.",
+            require_approval=require_approval,
+        )
+
+    async def append_file(
+        self,
+        path: str,
+        content: str,
+        description: str | None = None,
+        require_approval: bool = True,
+    ) -> FileOperationResult:
+        """Append content to an existing file (or create if missing) for chunked writes."""
+        resolved = resolve_safe_workspace_path(self.workspace_root, path)
+        rel_path = resolved.relative_to(self.workspace_root).as_posix()
+
+        original_content = ""
+        if resolved.exists():
+            if not resolved.is_file():
+                return FileOperationResult(
+                    success=False,
+                    operation=OperationType.EDIT_FILE,
+                    file_path=str(resolved),
+                    relative_path=rel_path,
+                    message=f"Target '{rel_path}' exists and is not a regular file.",
+                )
+            original_content = resolved.read_text(encoding="utf-8", errors="replace")
+
+        op_type = OperationType.EDIT_FILE if resolved.exists() else OperationType.CREATE_FILE
+        if not content:
             return FileOperationResult(
-                success=True,
+                success=False,
                 operation=op_type,
                 file_path=str(resolved),
                 relative_path=rel_path,
-                message=f"Successfully wrote '{rel_path}'.",
-                diff=diff_text,
+                message=f"Append content for '{rel_path}' cannot be empty.",
             )
 
-        if not require_approval:
-            return await _execute_write()
-
-        req = self.approval_manager.create_request(
-            operation=op_type,
-            description=description or f"{'Modify' if resolved.exists() else 'Create'} '{rel_path}'",
-            file_path=str(resolved),
-            relative_path=rel_path,
-            diff=diff_text,
+        proposed_content = original_content + content
+        total_lines = len(proposed_content.splitlines())
+        return await self._commit_file_content(
+            resolved=resolved,
+            rel_path=rel_path,
             original_content=original_content,
-            proposed_content=content,
-            additions=additions,
-            deletions=deletions,
-            execution_callback=_execute_write,
-        )
-
-        return FileOperationResult(
-            success=True,
-            operation=op_type,
-            file_path=str(resolved),
-            relative_path=rel_path,
-            message="File modification pending user approval.",
-            approval_required=True,
-            approval_request=req,
-            diff=diff_text,
+            proposed_content=proposed_content,
+            op_type=op_type,
+            description=description or f"Append to '{rel_path}'",
+            success_message=(
+                f"Successfully appended {len(content)} chars to '{rel_path}' "
+                f"(total {len(proposed_content)} chars, {total_lines} lines)."
+            ),
+            pending_message="File append pending user approval.",
+            require_approval=require_approval,
         )
 
     async def edit_file(

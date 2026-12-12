@@ -145,6 +145,14 @@ class ToolRegistry:
             handler=self._tool_write_file,
         ))
         self.register(ToolDefinition(
+            name="append_file",
+            description="Append text to the end of a file (creates if missing; use for writing >2 KB files in chunks after create_file).",
+            parameters={"path": "Relative file path", "content": "Text chunk to append", "description": "Reason"},
+            required=["path", "content"],
+            requires_approval=True,
+            handler=self._tool_append_file,
+        ))
+        self.register(ToolDefinition(
             name="edit_file",
             description="Replace an exact target code snippet in an existing file (requires approval).",
             parameters={"path": "Relative file path", "target": "Exact text to replace", "replacement": "New text"},
@@ -498,6 +506,25 @@ class ToolRegistry:
         return ToolResult(
             success=op_res.success,
             tool_name="write_file",
+            output=op_res.message,
+            approval_required=op_res.approval_required,
+            approval_request=op_res.approval_request,
+            error=None if op_res.success else op_res.message,
+        )
+
+    async def _tool_append_file(self, args: dict[str, Any]) -> ToolResult:
+        rel_path = str(args["path"])
+        op_res = await self.file_tools.append_file(
+            path=rel_path,
+            content=str(args["content"]),
+            description=args.get("description"),
+            require_approval=self._requires_approval(
+                OperationType.EDIT_FILE, tool_name="append_file", relative_path=rel_path
+            ),
+        )
+        return ToolResult(
+            success=op_res.success,
+            tool_name="append_file",
             output=op_res.message,
             approval_required=op_res.approval_required,
             approval_request=op_res.approval_request,

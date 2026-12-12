@@ -12,8 +12,9 @@ from app.llm.base import TokenUsage
 from app.llm.ollama_client import OllamaClient
 from app.llm.router import LLMRouter
 from app.memory.session_manager import SessionManager
+from app.orchestrator.tool_helpers import append_tool_turn_to_history, parse_tool_call_args
 from app.schemas.approval import ApprovalRequest
-from app.tools.registry import ToolRegistry
+from app.tools.registry import ToolRegistry, ToolResult
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ TOOL_SYSTEM_PROMPT = (
     "1. Use a tool whenever the user asks about the project's files or wants code created, changed, "
     "deleted, run, or tested.\n"
     "2. Never reply that you cannot access the user's files; call the appropriate tool instead.\n"
-    "3. Read a file with read_file before modifying or rewriting it.\n"
+    "3. Read a file with read_file before modifying or rewriting it. For large files (>2 KB), create a small starter file with create_file and append chunks with append_file.\n"
     "4. Answer directly in prose when no tool is needed (explanations, general questions, advice).\n"
     "5. Never claim a command or test ran unless a tool result confirms it.\n"
     "6. When finishing a coding task or project build, always explain clearly '## What Was Built' "
@@ -168,6 +169,7 @@ class ToolLoop:
             parts: list[str] = []
             thinking_parts: list[str] = []
             step_usage = TokenUsage()
+            step_finish_reason: str | None = None
 
             try:
                 async for delta in self.llm.stream_events(
@@ -193,6 +195,8 @@ class ToolLoop:
                         yield self._sse("token", {"token": delta.text})
                     if delta.tool_calls:
                         tool_calls.extend(delta.tool_calls)
+                    if delta.finish_reason:
+                        step_finish_reason = delta.finish_reason
                     if delta.usage:
                         step_usage.add(delta.usage)
                         turn_usage.add(delta.usage)
@@ -227,51 +231,53 @@ class ToolLoop:
                 route_announced = True
                 yield self._sse("route", {"mode": "agent", "source": "model", "provider": provider_id, "model": target_model})
 
-            assistant_msg: dict[str, Any] = {"role": "assistant", "content": text, "tool_calls": tool_calls}
-            if thinking_parts:
-                assistant_msg["reasoning_content"] = "".join(thinking_parts)
-            messages.append(assistant_msg)
+            valid_calls: list[dict[str, Any]] = []
+            tool_observations: list[tuple[str, str, str]] = []
+            deferred_errors: list[str] = []
 
             for call in tool_calls:
-                call_id = str(call.get("id") or "")
+                call_id = str(call.get("id") or "") or f"call_{step}_{len(valid_calls)}"
                 function = call.get("function") or {}
                 name = str(function.get("name") or "")
-                arguments = function.get("arguments") or {}
-                if isinstance(arguments, str):
-                    try:
-                        arguments = json.loads(arguments)
-                    except json.JSONDecodeError:
-                        arguments = {}
+                arguments, parse_error = parse_tool_call_args(function.get("arguments") or {}, name)
 
                 yield self._sse(
                     "tool_call",
                     {"iteration": step, "tool": name, "arguments": arguments},
                 )
 
-                tool_task = asyncio.create_task(
-                    self.registry.execute_tool(
-                        name,
-                        arguments,
-                        approval_notifier=notify_approval,
-                        cancel_event=cancel_event,
+                if parse_error:
+                    result = ToolResult(
+                        success=False,
+                        tool_name=name,
+                        output="",
+                        error=f"Invalid JSON tool arguments for {name}: {parse_error}",
                     )
-                )
-                while not tool_task.done():
-                    try:
-                        yield await asyncio.wait_for(approval_queue.get(), timeout=0.15)
-                    except TimeoutError:
-                        continue
-                while not approval_queue.empty():
-                    yield await approval_queue.get()
+                else:
+                    tool_task = asyncio.create_task(
+                        self.registry.execute_tool(
+                            name,
+                            arguments,
+                            approval_notifier=notify_approval,
+                            cancel_event=cancel_event,
+                        )
+                    )
+                    while not tool_task.done():
+                        try:
+                            yield await asyncio.wait_for(approval_queue.get(), timeout=0.15)
+                        except TimeoutError:
+                            continue
+                    while not approval_queue.empty():
+                        yield await approval_queue.get()
 
-                result = await tool_task
+                    result = await tool_task
                 actions_taken = True
 
                 path = str(arguments.get("path") or arguments.get("file_path") or "")
                 if result.success:
                     if name == "create_file" and path and path not in files_created:
                         files_created.append(path)
-                    elif name in {"write_file", "edit_file"} and path:
+                    elif name in {"write_file", "edit_file", "append_file"} and path:
                         if path not in files_created and path not in files_modified:
                             files_modified.append(path)
                     elif name in {"run_python_file", "install_dependencies"}:
@@ -295,13 +301,21 @@ class ToolLoop:
                         "output": observation,
                     },
                 )
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call_id or f"call_{step}_{name}",
-                    "name": name,
-                    "tool_name": name,
-                    "content": observation,
-                })
+                if parse_error:
+                    deferred_errors.append(observation)
+                else:
+                    valid_calls.append(call)
+                    tool_observations.append((call_id, name, observation))
+
+            append_tool_turn_to_history(
+                messages,
+                text=text,
+                thinking_parts=thinking_parts,
+                valid_calls=valid_calls,
+                tool_observations=tool_observations,
+                deferred_errors=deferred_errors,
+                finish_reason=step_finish_reason,
+            )
 
         # Step limit reached after executing tools: do one clean tool-free summary turn
         if actions_taken and not (cancel_event and cancel_event.is_set()):
@@ -349,5 +363,4 @@ class ToolLoop:
                 remaining_issues="None" if final_text else "Reached the tool-step limit before finishing.",
             ),
         )
-        yield self._sse("done", {"status": "completed", "usage": turn_usage.to_dict()})
         yield self._sse("done", {"status": "completed", "usage": turn_usage.to_dict()})

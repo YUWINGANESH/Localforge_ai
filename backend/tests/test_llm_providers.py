@@ -290,3 +290,46 @@ async def test_deepseek_prefix_cache_discount_tracking():
     assert usage["cost_usd"] == pytest.approx(expected_cost, rel=1e-4)
     await router.aclose()
 
+
+@pytest.mark.asyncio
+async def test_truncated_tool_call_reports_finish_reason_and_sanitizes_history():
+    from app.llm.providers import OpenAICompatibleProvider
+
+    settings = Settings(active_provider="deepseek", deepseek_api_key="sk-test-trunc-1234")
+    router = LLMRouter(settings=settings)
+
+    sse_lines = [
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_trunc","function":{"name":"create_file","arguments":"{\\"path\\":\\"src/App.tsx\\",\\"content\\":\\"unterminated"}}]},"finish_reason":"length"}]}',
+        "data: [DONE]",
+    ]
+    fake_resp = _FakeStreamResponse(200, sse_lines)
+
+    async def fake_send(_req, stream=False):
+        return fake_resp
+
+    with patch.object(httpx.AsyncClient, "send", side_effect=fake_send):
+        deltas = [
+            d
+            async for d in router.stream_events(
+                [{"role": "user", "content": "create App.tsx"}],
+                model="deepseek-chat",
+                usage_scope="trunc-ds",
+            )
+        ]
+
+    final = deltas[-1]
+    assert final.finish_reason == "length"
+    assert len(final.tool_calls) == 1
+    err = final.tool_calls[0]["function"]["arguments"]["_json_parse_error"]
+    assert "src/App.tsx" in err
+    assert "append_file" in err
+
+    # History formatter must strip _json_parse_error if ever present in assistant tool_calls
+    formatted = OpenAICompatibleProvider._format_messages(
+        [{"role": "assistant", "content": "", "tool_calls": final.tool_calls}],
+        "deepseek-chat",
+    )
+    assert "_json_parse_error" not in formatted[0]["tool_calls"][0]["function"]["arguments"]
+    assert formatted[0]["tool_calls"][0]["function"]["arguments"] == "{}"
+    await router.aclose()
+

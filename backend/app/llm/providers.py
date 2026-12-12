@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
@@ -234,16 +235,46 @@ def _raise_for_http_status(provider: str, status_code: int, body_text: str, head
     )
 
 
+def _extract_target_hint(raw_arguments: str) -> str:
+    match = re.search(r'"(?:path|file_path|name)"\s*:\s*"([^"\\]{1,120})"', raw_arguments)
+    return f" (target='{match.group(1)}')" if match else ""
+
+
+def _sanitize_args_for_history(args: Any) -> Any:
+    """Never feed synthetic _json_parse_error markers back to the LLM as past tool arguments."""
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args) if args.strip() else {}
+        except json.JSONDecodeError:
+            return {}
+        args = parsed
+    if isinstance(args, dict) and "_json_parse_error" in args:
+        return {}
+    return args
+
+
 def _normalize_tool_call(name: str, arguments: Any, call_id: str | None = None) -> dict[str, Any]:
     """Build a standard tool-call structure shared by ToolLoop, Swarm, and providers."""
     if isinstance(arguments, str):
         try:
             parsed_args = json.loads(arguments) if arguments.strip() else {}
+            if not isinstance(parsed_args, dict):
+                parsed_args = {
+                    "_json_parse_error": (
+                        f"Tool call '{name}' arguments must be a JSON object, got {type(parsed_args).__name__}."
+                    )
+                }
         except json.JSONDecodeError as exc:
+            hint = _extract_target_hint(arguments)
+            if name in {"create_file", "write_file", "edit_file", "append_file"}:
+                guidance = (
+                    "Create a small initial file (<2 KB) with `create_file` and add the rest in small chunks with `append_file`."
+                )
+            else:
+                guidance = "Keep arguments concise so JSON fits cleanly."
             parsed_args = {
                 "_json_parse_error": (
-                    f"Tool call '{name}' arguments were truncated or invalid JSON ({exc}). "
-                    "Keep file writes concise or split large files so JSON fits cleanly."
+                    f"Tool call '{name}'{hint} arguments were truncated or invalid JSON ({exc}). {guidance}"
                 )
             }
     elif isinstance(arguments, dict):
@@ -355,7 +386,7 @@ class OpenAICompatibleProvider(_PooledHTTPMixin, BaseLLMProvider):
                 tc_list = []
                 for idx, tc in enumerate(msg["tool_calls"]):
                     fn = tc.get("function") or {}
-                    args = fn.get("arguments", {})
+                    args = _sanitize_args_for_history(fn.get("arguments", {}))
                     args_str = args if isinstance(args, str) else json.dumps(args)
                     tc_list.append({
                         "id": tc.get("id") or f"call_{idx}",
@@ -554,12 +585,9 @@ class GeminiProvider(_PooledHTTPMixin, BaseLLMProvider):
                     parts.append({"text": str(content)})
                 for tc in msg.get("tool_calls") or []:
                     fn = tc.get("function") or {}
-                    args = fn.get("arguments") or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except json.JSONDecodeError:
-                            args = {}
+                    args = _sanitize_args_for_history(fn.get("arguments") or {})
+                    if not isinstance(args, dict):
+                        args = {}
                     parts.append({"functionCall": {"name": fn.get("name", ""), "args": args}})
                 if parts:
                     contents.append({"role": "model", "parts": parts})
@@ -749,12 +777,9 @@ class AnthropicProvider(_PooledHTTPMixin, BaseLLMProvider):
                     blocks.append({"type": "text", "text": str(content)})
                 for tc in msg.get("tool_calls") or []:
                     fn = tc.get("function") or {}
-                    args = fn.get("arguments") or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except json.JSONDecodeError:
-                            args = {}
+                    args = _sanitize_args_for_history(fn.get("arguments") or {})
+                    if not isinstance(args, dict):
+                        args = {}
                     blocks.append({
                         "type": "tool_use",
                         "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:10]}",

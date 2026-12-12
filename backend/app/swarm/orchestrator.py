@@ -18,6 +18,7 @@ from app.llm.base import TokenUsage
 from app.llm.router import LLMRouter
 from app.memory.session_manager import SessionManager
 from app.orchestrator.concurrency import swarm_concurrency
+from app.orchestrator.tool_helpers import append_tool_turn_to_history, parse_tool_call_args
 from app.schemas.approval import ApprovalRequest
 from app.security.approval_manager import ApprovalManager
 from app.security.approval_policy import ApprovalMode, resolve_approval_mode
@@ -40,11 +41,13 @@ COORDINATOR_SYSTEM_PROMPT = (
     "Use `workspace='branch'` (default) for workers that edit files so they never overwrite each other; "
     "use `workspace='inherit'` for read-only reviewers or verifiers.\n"
     "3. Always specify exact repository-relative paths in worker briefs (e.g., `backend/main.py`, `frontend/index.html`) "
-    "so workers never write files at the wrong folder depth.\n"
-    "4. Call `swarm_wait(require_done=true)` to sleep efficiently until workers post `[done]` on the board "
+    "so workers never write files at the wrong folder depth. Keep worker scopes bounded and modular "
+    "(do not ask a worker to cram many components into one giant file; instruct them to use `create_file` + `append_file` for files >2 KB). "
+    "If worker B depends on worker A's files, `swarm_land` worker A before spawning worker B so B's branch includes A's files.\n"
+    "4. Call `swarm_wait(require_done=true)` to sleep efficiently until workers post `[done]` (or `[incomplete]`/`[error]`) on the board "
     "(do NOT busy-poll `swarm_status` or `read_board`).\n"
-    "5. Workers that go `waiting` can be revived cleanly with `post_message(\"@worker <follow-up instructions>\")`; "
-    "check `[INCOMPLETE` markers and revive or inspect before landing.\n"
+    "5. Workers that go `waiting` can be revived cleanly with `post_message(\"@worker <follow-up instructions>\")`. "
+    "Treat `[incomplete]` and `[error]` as unfinished — never blindly `swarm_land` or `swarm_kill` an `[incomplete]` worker without reviving/fixing or inspecting its partial diff.\n"
     "6. Once workers finish, call `swarm_land(name=...)` for each editing worker to integrate their changes into the main workspace.\n"
     "7. After landing edits, spawn a `verifier` worker (`workspace='inherit'`) or call `run_checks` to verify tests/lint.\n"
     "8. Call `swarm_kill` on finished workers once their work is landed and verified, and call `update_steps` marking ALL steps `done`.\n"
@@ -59,6 +62,8 @@ WORKER_SYSTEM_PROMPT = (
     "(for example, if you own 'backend/', create 'backend/main.py', NOT 'main.py').\n"
     "Read existing files before editing them, implement your scoped assignment completely, use `run_checks` when available "
     "instead of writing ad-hoc runner scripts, and keep calling tools until everything is finished and verified.\n"
+    "For files larger than ~2 KB, create a small initial skeleton with `create_file` and append remaining sections in <2 KB chunks using `append_file`.\n"
+    "Do NOT repeat the exact same failing tool call; if an edit or write fails, read the file or switch to `append_file` / `write_file`.\n"
     "Do NOT stop on prose-only narration; ONLY call `post_message` with `@coordinator [done] <concise summary>` "
     "after all required files are created/updated and checked.\n"
     "If you need coordination with another member, post on the board with `@name` and use `swarm_wait`."
@@ -82,6 +87,29 @@ class _MemberRuntime:
     error: str | None = None
     messages: list[dict[str, Any]] = field(default_factory=list)
     pending_wakeups: list[tuple[int, str]] = field(default_factory=list)
+    recent_call_signatures: list[str] = field(default_factory=list)
+    sigs_since_last_edit: list[str] = field(default_factory=list)
+    consecutive_failures: int = 0
+    consecutive_loop_blocks: int = 0
+    parse_error_counts: dict[str, int] = field(default_factory=dict)
+
+
+READ_ONLY_WORKER_TOOLS = frozenset({
+    "list_files",
+    "read_file",
+    "search_files",
+    "search_code",
+    "inspect_project",
+    "detect_dependencies",
+    "inspect_error",
+    "get_terminal_output",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "read_board",
+})
+FILE_MUTATING_TOOLS = frozenset({"create_file", "write_file", "append_file", "edit_file", "delete_file"})
+CHECK_EXEC_TOOLS = frozenset({"run_tests", "run_checks", "run_python_file"})
 
 
 def _sse(event_type: str, data: dict[str, Any]) -> str:
@@ -338,10 +366,15 @@ class SwarmCoordinator:
                     else:
                         member.messages.append({"role": "user", "content": combined})
                     member.last_seq_seen = max(member.last_seq_seen, board_seq_cursor["seq"])
+                    # Fresh coordinator wakeup resets consecutive failure/abort counters for the new turn
+                    member.consecutive_failures = 0
+                    member.consecutive_loop_blocks = 0
+                    member.parse_error_counts.clear()
 
                 w_messages = member.messages
 
                 posted_done = False
+                posted_incomplete = False
                 last_summary = ""
                 prose_turns = 0
                 actions_taken = 0
@@ -359,6 +392,7 @@ class SwarmCoordinator:
                         parts: list[str] = []
                         thinking_parts: list[str] = []
                         step_usage = TokenUsage()
+                        step_finish_reason: str | None = None
 
                         # Resolve current model dynamically in case coordinator switched it via swarm_model
                         async for delta in self.llm.stream_events(
@@ -376,6 +410,8 @@ class SwarmCoordinator:
                                 parts.append(delta.text)
                             if delta.tool_calls:
                                 tool_calls.extend(delta.tool_calls)
+                            if delta.finish_reason:
+                                step_finish_reason = delta.finish_reason
                             if delta.usage:
                                 step_usage.add(delta.usage)
                                 member.usage.add(delta.usage)
@@ -407,42 +443,47 @@ class SwarmCoordinator:
                             # Do not abort mid-task if the model narrated before acting; nudge it back to tools.
                             if not posted_done and prose_turns < 3 and step < worker_budget:
                                 w_messages.append({"role": "assistant", "content": text})
+                                length_hint = (
+                                    " Your previous response hit the output token limit (`finish_reason='length'`); keep output concise."
+                                    if step_finish_reason == "length"
+                                    else ""
+                                )
                                 w_messages.append({
                                     "role": "user",
                                     "content": (
-                                        "Continue using tools to finish creating/checking your files. "
+                                        "Continue using tools to finish creating/checking your files."
+                                        f"{length_hint} "
                                         "Only call `post_message` with `@coordinator [done] <summary>` once your work is complete."
                                     ),
                                 })
                                 continue
                             if not posted_done:
-                                msg_text = f"@coordinator [done] {last_summary[:800] or 'Completed assigned work.'}"
-                                await self.board.post_message(sid, member.name, msg_text)
-                                posted_done = True
+                                if actions_taken == 0:
+                                    msg_text = (
+                                        f"@coordinator [incomplete] Worker stopped after {prose_turns} prose-only turn(s) "
+                                        f"without calling tools. {last_summary[:400]}"
+                                    )
+                                    await self.board.post_message(sid, member.name, msg_text)
+                                    posted_incomplete = True
+                                else:
+                                    msg_text = f"@coordinator [done] {last_summary[:800] or 'Completed assigned work.'}"
+                                    await self.board.post_message(sid, member.name, msg_text)
+                                    posted_done = True
                             break
 
                         prose_turns = 0
                         actions_taken += 1
 
-                        assistant_msg: dict[str, Any] = {"role": "assistant", "content": text, "tool_calls": tool_calls}
-                        if thinking_parts:
-                            assistant_msg["reasoning_content"] = "".join(thinking_parts)
-                        w_messages.append(assistant_msg)
+                        valid_calls: list[dict[str, Any]] = []
+                        tool_observations: list[tuple[str, str, str]] = []
+                        deferred_errors: list[str] = []
+                        abort_reason = ""
 
                         for call in tool_calls:
-                            call_id = str(call.get("id") or "")
+                            call_id = str(call.get("id") or "") or f"call_{step}_{len(valid_calls)}"
                             fn = call.get("function") or {}
                             t_name = str(fn.get("name") or "")
-                            t_args = fn.get("arguments") or {}
-                            parse_error = ""
-                            if isinstance(t_args, str):
-                                try:
-                                    t_args = json.loads(t_args)
-                                except json.JSONDecodeError as exc:
-                                    parse_error = str(exc)
-                                    t_args = {}
-                            if isinstance(t_args, dict) and "_json_parse_error" in t_args:
-                                parse_error = str(t_args.get("_json_parse_error") or "invalid JSON arguments")
+                            t_args, parse_error = parse_tool_call_args(fn.get("arguments") or {}, t_name)
 
                             await emit(
                                 "swarm_worker_log",
@@ -459,51 +500,134 @@ class SwarmCoordinator:
 
                             if parse_error:
                                 ok = False
-                                obs = f"Invalid JSON tool arguments for {t_name}: {parse_error}. Retry with valid compact JSON."
-                            elif t_name == "post_message":
-                                content = str(t_args.get("content") or "")
-                                msg = await self.board.post_message(sid, member.name, content)
-                                if msg.is_done:
-                                    posted_done = True
-                                obs = f"Posted board message #{msg.seq}."
-                                ok = True
-                            elif t_name == "read_board":
-                                since = int(t_args.get("since_seq") or 0)
-                                rows = self.board.read_board(sid, since_seq=since)
-                                if rows:
-                                    member.last_seq_seen = max(member.last_seq_seen, rows[-1].seq)
-                                obs = json.dumps([r.to_dict() for r in rows])
-                                ok = True
-                            elif t_name == "swarm_wait":
-                                timeout_s = float(t_args.get("timeout") or 30)
-                                member.status = "waiting"
-                                await _emit_member_state(member)
-                                msgs = await self.board.wait_for_messages(
-                                    sid,
-                                    since_seq=member.last_seq_seen,
-                                    for_recipient=member.name,
-                                    ignore_sender=member.name,
-                                    timeout=min(timeout_s, 120.0),
-                                    cancel_event=cancel_event,
+                                target_m = re.search(r"target='([^']+)'", parse_error)
+                                err_key = f"{t_name}:{target_m.group(1) if target_m else ''}"
+                                err_count = member.parse_error_counts.get(err_key, 0) + 1
+                                member.parse_error_counts[err_key] = err_count
+                                member.consecutive_failures += 1
+                                extra = (
+                                    " STOP repeating the same large payload: write a small <1.5 KB initial file with `create_file` "
+                                    "and add remaining sections in small chunks using `append_file`."
+                                    if err_count >= 2
+                                    else ""
                                 )
-                                member.status = "working"
-                                await _emit_member_state(member)
-                                if msgs:
-                                    member.last_seq_seen = max(member.last_seq_seen, msgs[-1].seq)
-                                obs = json.dumps([m.to_dict() for m in msgs]) if msgs else "Timed out waiting for messages."
-                                ok = True
+                                obs = f"Invalid JSON tool arguments for {t_name}: {parse_error}{extra}"
+                                deferred_errors.append(obs)
+                                if err_count >= 3 or member.consecutive_failures >= 5:
+                                    abort_reason = (
+                                        f"Repeated JSON truncation on '{err_key}' ({err_count}x)."
+                                    )
                             else:
-                                res = await registry.execute_tool(
-                                    t_name,
-                                    t_args,
-                                    approval_notifier=notify_approval,
-                                    cancel_event=cancel_event,
-                                )
-                                ok = res.success
-                                obs = res.output if res.success else (res.error or res.output)
-                                cap = max(400, self.settings.max_observation_chars)
-                                if len(obs) > cap:
-                                    obs = obs[:350] + "\n... [truncated] ...\n" + obs[-(cap - 350):]
+                                call_sig = f"{t_name}:{json.dumps(t_args, sort_keys=True)}"
+                                loop_blocked_msg = ""
+                                if t_name in READ_ONLY_WORKER_TOOLS:
+                                    # Allow brief sequential reads, but block persistent identical polling (>4 in a row)
+                                    if (
+                                        len(member.sigs_since_last_edit) >= 4
+                                        and all(s == call_sig for s in member.sigs_since_last_edit[-4:])
+                                    ):
+                                        loop_blocked_msg = (
+                                            f"LOOP DETECTED: You repeated '{t_name}' with identical arguments 4+ times without making progress. "
+                                            "Take action with a mutating tool or post status."
+                                        )
+                                elif t_name in CHECK_EXEC_TOOLS:
+                                    if call_sig in member.sigs_since_last_edit[-6:]:
+                                        loop_blocked_msg = (
+                                            f"LOOP DETECTED: You already ran '{t_name}' with these exact arguments and have not edited any files since. "
+                                            "Edit the code before re-running checks/tests."
+                                        )
+                                elif t_name != "swarm_wait":
+                                    if call_sig in member.recent_call_signatures[-6:]:
+                                        if t_name == "edit_file":
+                                            loop_blocked_msg = (
+                                                "LOOP DETECTED: You already called `edit_file` with those exact arguments. "
+                                                "Call `read_file` on the target lines and supply a DIFFERENT edit, or rewrite with `write_file`/`create_file`+`append_file`."
+                                            )
+                                        elif t_name in {"create_file", "write_file", "append_file"}:
+                                            loop_blocked_msg = (
+                                                f"LOOP DETECTED: You already called `{t_name}` with those exact arguments. "
+                                                "Do NOT repeat identical file writes. Move to the next chunk/file or fix errors."
+                                            )
+                                        else:
+                                            loop_blocked_msg = (
+                                                f"LOOP DETECTED: You already called `{t_name}` with those exact arguments. "
+                                                "Choose a different tool or different arguments."
+                                            )
+
+                                if loop_blocked_msg:
+                                    ok = False
+                                    obs = loop_blocked_msg
+                                    member.consecutive_loop_blocks += 1
+                                    member.consecutive_failures += 1
+                                    if member.consecutive_loop_blocks >= 3 or member.consecutive_failures >= 5:
+                                        abort_reason = (
+                                            f"Aborted stuck retry loop on '{t_name}' "
+                                            f"({member.consecutive_loop_blocks} blocked repeat(s))."
+                                        )
+                                else:
+                                    member.recent_call_signatures = (member.recent_call_signatures + [call_sig])[-20:]
+                                    member.sigs_since_last_edit = (member.sigs_since_last_edit + [call_sig])[-20:]
+
+                                    if t_name == "post_message":
+                                        content = str(t_args.get("content") or "")
+                                        msg = await self.board.post_message(sid, member.name, content)
+                                        if msg.is_done:
+                                            posted_done = True
+                                        obs = f"Posted board message #{msg.seq}."
+                                        ok = True
+                                    elif t_name == "read_board":
+                                        since = int(t_args.get("since_seq") or 0)
+                                        rows = self.board.read_board(sid, since_seq=since)
+                                        if rows:
+                                            member.last_seq_seen = max(member.last_seq_seen, rows[-1].seq)
+                                        obs = json.dumps([r.to_dict() for r in rows])
+                                        ok = True
+                                    elif t_name == "swarm_wait":
+                                        timeout_s = float(t_args.get("timeout") or 30)
+                                        member.status = "waiting"
+                                        await _emit_member_state(member)
+                                        msgs = await self.board.wait_for_messages(
+                                            sid,
+                                            since_seq=member.last_seq_seen,
+                                            for_recipient=member.name,
+                                            ignore_sender=member.name,
+                                            timeout=min(timeout_s, 120.0),
+                                            cancel_event=cancel_event,
+                                        )
+                                        member.status = "working"
+                                        await _emit_member_state(member)
+                                        if msgs:
+                                            member.last_seq_seen = max(member.last_seq_seen, msgs[-1].seq)
+                                        obs = json.dumps([m.to_dict() for m in msgs]) if msgs else "Timed out waiting for messages."
+                                        ok = True
+                                    else:
+                                        res = await registry.execute_tool(
+                                            t_name,
+                                            t_args,
+                                            approval_notifier=notify_approval,
+                                            cancel_event=cancel_event,
+                                        )
+                                        ok = res.success
+                                        obs = res.output if res.success else (res.error or res.output)
+                                        cap = max(400, self.settings.max_observation_chars)
+                                        if len(obs) > cap:
+                                            obs = obs[:350] + "\n... [truncated] ...\n" + obs[-(cap - 350):]
+
+                                    if ok:
+                                        member.consecutive_failures = 0
+                                        member.consecutive_loop_blocks = 0
+                                        member.parse_error_counts.clear()
+                                        if t_name in FILE_MUTATING_TOOLS:
+                                            member.sigs_since_last_edit.clear()
+                                    else:
+                                        member.consecutive_failures += 1
+                                        if member.consecutive_failures >= 5:
+                                            abort_reason = (
+                                                f"Aborted after {member.consecutive_failures} consecutive failed tool calls (last: {t_name})."
+                                            )
+
+                                valid_calls.append(call)
+                                tool_observations.append((call_id, t_name, obs))
 
                             await emit(
                                 "swarm_worker_log",
@@ -518,13 +642,36 @@ class SwarmCoordinator:
                                 },
                                 log_member=member.name,
                             )
-                            w_messages.append({
-                                "role": "tool",
-                                "tool_call_id": call_id or f"call_{step}_{t_name}",
-                                "name": t_name,
-                                "tool_name": t_name,
-                                "content": obs,
-                            })
+
+                        append_tool_turn_to_history(
+                            w_messages,
+                            text=text,
+                            thinking_parts=thinking_parts,
+                            valid_calls=valid_calls,
+                            tool_observations=tool_observations,
+                            deferred_errors=deferred_errors,
+                            finish_reason=step_finish_reason,
+                        )
+
+                        if abort_reason:
+                            await emit(
+                                "swarm_worker_log",
+                                {
+                                    "swarm_id": sid,
+                                    "member": member.name,
+                                    "event_type": "loop_abort",
+                                    "step": step,
+                                    "text": abort_reason,
+                                },
+                                log_member=member.name,
+                            )
+                            await self.board.post_message(
+                                sid,
+                                member.name,
+                                f"@coordinator [incomplete] {abort_reason} {last_summary[:400]}".strip(),
+                            )
+                            posted_incomplete = True
+                            break
 
                         if posted_done:
                             break
@@ -543,12 +690,12 @@ class SwarmCoordinator:
                                 log_member=member.name,
                             )
 
-                    if not posted_done and member.status != "killed":
+                    if not posted_done and not posted_incomplete and member.status != "killed":
                         await self.board.post_message(
                             sid,
                             member.name,
                             (
-                                f"@coordinator [done] [INCOMPLETE - step limit reached after {actions_taken} tool turn(s)] "
+                                f"@coordinator [incomplete] Step limit reached after {actions_taken} tool turn(s). "
                                 f"{last_summary[:550] or 'Handing back before finishing all steps.'}"
                             ),
                         )
@@ -570,7 +717,7 @@ class SwarmCoordinator:
                     member.error = str(exc)
                     member.status = "stopped"
                     await _emit_member_state(member)
-                    await self.board.post_message(sid, member.name, f"@coordinator [done] Error: {exc}")
+                    await self.board.post_message(sid, member.name, f"@coordinator [error] Error: {exc}")
 
         def _spawn_worker(
             name: str,
@@ -739,6 +886,7 @@ class SwarmCoordinator:
                 parts: list[str] = []
                 thinking_parts: list[str] = []
                 step_usage = TokenUsage()
+                coord_finish_reason: str | None = None
 
                 async for delta in self.llm.stream_events(
                     coord_messages,
@@ -761,6 +909,8 @@ class SwarmCoordinator:
                         await emit("token", {"token": delta.text})
                     if delta.tool_calls:
                         tool_calls.extend(delta.tool_calls)
+                    if delta.finish_reason:
+                        coord_finish_reason = delta.finish_reason
                     if delta.usage:
                         step_usage.add(delta.usage)
                         coord_member.usage.add(delta.usage)
@@ -826,27 +976,26 @@ class SwarmCoordinator:
                     break
 
                 coord_prose_nudges = 0
-                assistant_msg: dict[str, Any] = {"role": "assistant", "content": text, "tool_calls": tool_calls}
-                if thinking_parts:
-                    assistant_msg["reasoning_content"] = "".join(thinking_parts)
-                coord_messages.append(assistant_msg)
+                coord_valid_calls: list[dict[str, Any]] = []
+                coord_observations: list[tuple[str, str, str]] = []
+                coord_deferred_errors: list[str] = []
 
                 for call in tool_calls:
-                    call_id = str(call.get("id") or "")
+                    call_id = str(call.get("id") or "") or f"call_coord_{step}_{len(coord_valid_calls)}"
                     fn = call.get("function") or {}
                     t_name = str(fn.get("name") or "")
-                    t_args = fn.get("arguments") or {}
-                    if isinstance(t_args, str):
-                        try:
-                            t_args = json.loads(t_args)
-                        except json.JSONDecodeError:
-                            t_args = {}
+                    t_args, parse_error = parse_tool_call_args(fn.get("arguments") or {}, t_name)
 
                     await emit("tool_call", {"iteration": f"coord_{step}", "tool": t_name, "arguments": t_args}, log_member="coordinator")
                     ok = True
                     obs = ""
 
-                    if t_name == "swarm_title":
+                    if parse_error:
+                        ok = False
+                        obs = f"Invalid JSON tool arguments for '{t_name}': {parse_error}. Retry with valid compact JSON."
+                        coord_deferred_errors.append(obs)
+
+                    elif t_name == "swarm_title":
                         title = str(t_args.get("title") or title).strip() or title
                         self.store.update_swarm(sid, title=title)
                         await emit("swarm_title", {"swarm_id": sid, "title": title})
@@ -863,31 +1012,35 @@ class SwarmCoordinator:
                         obs = f"Updated {len(steps_state)} steps."
 
                     elif t_name == "swarm_add":
-                        base_name = str(t_args.get("name") or "worker")
-                        role = str(t_args.get("role") or "Worker")
-                        brief = str(t_args.get("brief") or "")
-                        model_ov = t_args.get("model")
-                        ws_mode = str(t_args.get("workspace") or self.settings.swarm_default_workspace_mode or "branch")
-                        tasks = t_args.get("tasks")
-
-                        spawned: list[_MemberRuntime] = []
-                        if isinstance(tasks, list) and tasks:
-                            for idx, slice_target in enumerate(tasks, start=1):
-                                w_name = f"{_sanitize_worker_name(base_name)[:18]}-{idx}"
-                                slice_brief = f"{brief}\n\nAssigned slice: {slice_target}"
-                                m = _spawn_worker(w_name, role, slice_brief, model_override=model_ov, workspace_mode=ws_mode)
-                                spawned.append(m)
+                        raw_name = str(t_args.get("name") or "").strip()
+                        brief = str(t_args.get("brief") or "").strip()
+                        if not raw_name or not brief:
+                            ok = False
+                            obs = "swarm_add requires non-empty 'name' and 'brief' arguments."
                         else:
-                            m = _spawn_worker(base_name, role, brief, model_override=model_ov, workspace_mode=ws_mode)
-                            spawned.append(m)
+                            role = str(t_args.get("role") or "Worker")
+                            model_ov = t_args.get("model")
+                            ws_mode = str(t_args.get("workspace") or self.settings.swarm_default_workspace_mode or "branch")
+                            tasks = t_args.get("tasks")
 
-                        for m in spawned:
-                            await _emit_member_state(m)
-                            await self.board.post_message(sid, "coordinator", f"@{m.name} {m.brief}")
-                        obs = json.dumps([
-                            {"name": m.name, "role": m.role, "model": f"{m.provider}:{m.model}", "workspace": m.workspace_mode}
-                            for m in spawned
-                        ])
+                            spawned: list[_MemberRuntime] = []
+                            if isinstance(tasks, list) and tasks:
+                                for idx, slice_target in enumerate(tasks, start=1):
+                                    w_name = f"{_sanitize_worker_name(raw_name)[:18]}-{idx}"
+                                    slice_brief = f"{brief}\n\nAssigned slice: {slice_target}"
+                                    m = _spawn_worker(w_name, role, slice_brief, model_override=model_ov, workspace_mode=ws_mode)
+                                    spawned.append(m)
+                            else:
+                                m = _spawn_worker(raw_name, role, brief, model_override=model_ov, workspace_mode=ws_mode)
+                                spawned.append(m)
+
+                            for m in spawned:
+                                await _emit_member_state(m)
+                                await self.board.post_message(sid, "coordinator", f"@{m.name} {m.brief}")
+                            obs = json.dumps([
+                                {"name": m.name, "role": m.role, "model": f"{m.provider}:{m.model}", "workspace": m.workspace_mode}
+                                for m in spawned
+                            ])
 
                     elif t_name == "swarm_status":
                         obs = json.dumps([
@@ -975,6 +1128,7 @@ class SwarmCoordinator:
                             since_seq=coord_member.last_seq_seen,
                             ignore_sender="coordinator",
                             require_done=req_done,
+                            wake_on_incomplete=req_done,
                             timeout=timeout_s,
                             cancel_event=cancel_event,
                         )
@@ -1001,13 +1155,19 @@ class SwarmCoordinator:
                         {"iteration": f"coord_{step}", "tool": t_name, "success": ok, "output": obs[:800]},
                         log_member="coordinator",
                     )
-                    coord_messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id or f"call_coord_{step}_{t_name}",
-                        "name": t_name,
-                        "tool_name": t_name,
-                        "content": obs,
-                    })
+                    if not parse_error:
+                        coord_valid_calls.append(call)
+                        coord_observations.append((call_id, t_name, obs))
+
+                append_tool_turn_to_history(
+                    coord_messages,
+                    text=text,
+                    thinking_parts=thinking_parts,
+                    valid_calls=coord_valid_calls,
+                    tool_observations=coord_observations,
+                    deferred_errors=coord_deferred_errors,
+                    finish_reason=coord_finish_reason,
+                )
 
                 if step == self.max_coordinator_steps:
                     hit_step_limit = True
