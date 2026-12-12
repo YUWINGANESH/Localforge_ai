@@ -2,7 +2,9 @@
 import asyncio
 import logging
 import os
+import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -107,30 +109,53 @@ class CommandRunner:
         self._validate_command_safety(command)
         exec_id = str(uuid.uuid4())[:8]
         effective_timeout = timeout or self.timeout
-        start_time = asyncio.get_event_loop().time()
 
         logger.info("Executing command [%s] in %s: %s", exec_id, self.workspace_root, command)
 
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            cwd=str(self.workspace_root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=self._build_safe_env(),
-        )
-
+        start_time = time.monotonic()
         timed_out = False
-        try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
-        except TimeoutError:
-            timed_out = True
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            stdout_bytes, stderr_bytes = await proc.communicate()
+        return_code = -1
+        stdout_bytes = b""
+        stderr_bytes = b""
+        safe_env = self._build_safe_env()
 
-        duration = round(asyncio.get_event_loop().time() - start_time, 2)
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                command,
+                cwd=str(self.workspace_root),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=safe_env,
+            )
+            try:
+                stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
+                return_code = proc.returncode if proc.returncode is not None else -1
+            except TimeoutError:
+                timed_out = True
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                stdout_bytes, stderr_bytes = await proc.communicate()
+        except NotImplementedError:
+            # Windows SelectorEventLoop (used by uvicorn --reload) does not support asyncio subprocesses.
+            def _run_sync() -> tuple[int, bytes, bytes, bool]:
+                try:
+                    completed = subprocess.run(
+                        command,
+                        cwd=str(self.workspace_root),
+                        shell=True,
+                        capture_output=True,
+                        timeout=effective_timeout,
+                        env=safe_env,
+                    )
+                    return completed.returncode, completed.stdout or b"", completed.stderr or b"", False
+                except subprocess.TimeoutExpired as exc:
+                    return -1, exc.stdout or b"", exc.stderr or b"", True
+
+            return_code, stdout_bytes, stderr_bytes, timed_out = await asyncio.to_thread(_run_sync)
+
+        duration = round(time.monotonic() - start_time, 2)
         raw_out = stdout_bytes.decode("utf-8", errors="replace")
         raw_err = stderr_bytes.decode("utf-8", errors="replace")
 
@@ -146,7 +171,7 @@ class CommandRunner:
         res = CommandResult(
             execution_id=exec_id,
             command=command,
-            return_code=-1 if timed_out else (proc.returncode if proc.returncode is not None else -1),
+            return_code=-1 if timed_out else return_code,
             stdout=clean_out,
             stderr=clean_err,
             timed_out=timed_out,

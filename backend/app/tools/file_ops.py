@@ -3,6 +3,7 @@ import logging
 import os
 from pathlib import Path
 
+from app.context.scanner import invalidate_workspace_cache
 from app.schemas.approval import FileOperationResult, OperationType
 from app.security.approval_manager import ApprovalManager, get_approval_manager
 from app.security.path_guard import resolve_safe_workspace_path
@@ -47,6 +48,7 @@ class FileTools:
         async def _execute_create() -> FileOperationResult:
             resolved.parent.mkdir(parents=True, exist_ok=True)
             resolved.write_text(content, encoding="utf-8")
+            invalidate_workspace_cache(self.workspace_root)
             logger.info("Created file: %s", rel_path)
             return FileOperationResult(
                 success=True,
@@ -123,6 +125,7 @@ class FileTools:
         async def _execute_write() -> FileOperationResult:
             resolved.parent.mkdir(parents=True, exist_ok=True)
             resolved.write_text(content, encoding="utf-8")
+            invalidate_workspace_cache(self.workspace_root)
             logger.info("Wrote file: %s", rel_path)
             return FileOperationResult(
                 success=True,
@@ -215,6 +218,7 @@ class FileTools:
 
         async def _execute_edit() -> FileOperationResult:
             resolved.write_text(proposed_content, encoding="utf-8")
+            invalidate_workspace_cache(self.workspace_root)
             logger.info("Edited file: %s", rel_path)
             return FileOperationResult(
                 success=True,
@@ -285,6 +289,7 @@ class FileTools:
 
         async def _execute_delete() -> FileOperationResult:
             os.remove(resolved)
+            invalidate_workspace_cache(self.workspace_root)
             logger.info("Deleted file: %s", rel_path)
             return FileOperationResult(
                 success=True,

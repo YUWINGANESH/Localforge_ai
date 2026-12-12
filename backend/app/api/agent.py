@@ -1,5 +1,4 @@
 """API endpoints for running and cancelling autonomous coding tasks."""
-import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -12,15 +11,14 @@ from app.llm.ollama_client import OllamaClient, get_ollama_client
 from app.memory.project_memory import MemoryService, get_memory_service
 from app.memory.session_manager import SessionManager, get_session_manager
 from app.orchestrator.agent import AgentOrchestrator
+from app.orchestrator.concurrency import active_task_lock
 from app.schemas.agent import AgentRunRequest
 from app.schemas.chat import StopChatRequest
 from app.security.approval_manager import ApprovalManager, get_approval_manager
+from app.security.approval_policy import resolve_approval_mode
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent", tags=["Agent"])
-
-# Enforce strict concurrency limit (1 autonomous task at a time for 4GB VRAM / 16GB RAM)
-_active_task_lock = asyncio.Lock()
 
 
 @router.post("/run")
@@ -36,7 +34,7 @@ async def run_agent_task(
     Launch an autonomous software engineering task using the bounded ReAct loop.
     Streams structured SSE events: activity, plan, thought, tool_call, approval_required, tool_result, report.
     """
-    if _active_task_lock.locked():
+    if active_task_lock.locked():
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="An autonomous agent task is already running. Please wait or stop the current task first.",
@@ -44,6 +42,11 @@ async def run_agent_task(
 
     session_id = payload.session_id or "default"
     cancel_event = session_manager.register_cancel_event(session_id)
+    effective_mode = resolve_approval_mode(
+        payload.approval_mode,
+        auto_approve=payload.auto_approve,
+        fallback_mode=settings.approval_mode,
+    )
 
     orchestrator = AgentOrchestrator(
         workspace_root=settings.get_effective_workspace(),
@@ -52,10 +55,11 @@ async def run_agent_task(
         settings=settings,
         memory_service=memory_service,
         auto_approve=payload.auto_approve,
+        approval_mode=effective_mode,
     )
 
     async def event_stream() -> AsyncIterator[str]:
-        async with _active_task_lock:
+        async with active_task_lock:
             try:
                 async for sse_chunk in orchestrator.run_task_stream(
                     prompt=payload.prompt,

@@ -18,6 +18,7 @@ from app.context.search import CodeSearchEngine
 from app.execution.command_runner import CommandRunner
 from app.schemas.approval import ApprovalRequest, OperationType
 from app.security.approval_manager import ApprovalManager, get_approval_manager
+from app.security.approval_policy import ApprovalMode, resolve_approval_mode, should_require_approval
 from app.security.path_guard import PathSecurityError, resolve_safe_workspace_path
 from app.tools.error_inspector import inspect_error_trace
 from app.tools.file_ops import FileTools
@@ -57,10 +58,15 @@ class ToolRegistry:
         workspace_root: Path,
         approval_manager: ApprovalManager | None = None,
         auto_approve: bool = False,
+        approval_mode: ApprovalMode | None = None,
+        *,
+        isolated_workspace: bool = False,
     ):
         self.workspace_root = workspace_root.resolve()
         self.approval_manager = approval_manager or get_approval_manager()
-        self.auto_approve = auto_approve
+        self.approval_mode = resolve_approval_mode(approval_mode, auto_approve=auto_approve, fallback_mode="manual")
+        self.auto_approve = self.approval_mode == "turbo"
+        self.isolated_workspace = isolated_workspace
 
         self.scanner = WorkspaceScanner(self.workspace_root)
         self.search_engine = CodeSearchEngine(self.workspace_root)
@@ -70,6 +76,23 @@ class ToolRegistry:
 
         self._tools: dict[str, ToolDefinition] = {}
         self._register_all_tools()
+
+    def _requires_approval(
+        self,
+        operation: OperationType,
+        *,
+        tool_name: str = "",
+        relative_path: str | None = None,
+        command: str | None = None,
+    ) -> bool:
+        return should_require_approval(
+            self.approval_mode,
+            operation,
+            tool_name=tool_name,
+            relative_path=relative_path,
+            command=command,
+            isolated_workspace=self.isolated_workspace,
+        )
 
     def _register_all_tools(self):
         # --- FILE OPERATIONS (1 - 8) ---
@@ -156,6 +179,14 @@ class ToolRegistry:
             handler=self._tool_run_tests,
         ))
         self.register(ToolDefinition(
+            name="run_checks",
+            description="Run code quality/syntax checks inside workspace: 'ruff', 'pytest', 'tsc', or 'py_compile' (requires approval).",
+            parameters={"tool": "'ruff', 'pytest', 'tsc', or 'py_compile'", "target": "Relative file or directory path (default '.')"},
+            required=["tool"],
+            requires_approval=True,
+            handler=self._tool_run_checks,
+        ))
+        self.register(ToolDefinition(
             name="inspect_project",
             description="Scan repository to inspect structure, languages, frameworks, and entry points.",
             parameters={},
@@ -236,6 +267,44 @@ class ToolRegistry:
             lines.append(f"- {t.name}({params}): {t.description}")
         return "\n".join(lines)
 
+    # Arguments that are numeric rather than text.
+    INTEGER_ARGS = {"max_files", "start_line", "end_line", "limit"}
+
+    def get_ollama_tools(self, names: list[str] | None = None) -> list[dict[str, Any]]:
+        """
+        Render registered tools as Ollama function-calling schemas.
+
+        Ollama (and the model template) handle when to call them; no keyword
+        routing is involved.
+        """
+        schemas: list[dict[str, Any]] = []
+        for name, tool in self._tools.items():
+            if names is not None and name not in names:
+                continue
+
+            properties = {
+                param: {
+                    "type": "integer" if param in self.INTEGER_ARGS else "string",
+                    "description": description,
+                }
+                for param, description in tool.parameters.items()
+            }
+            parameters: dict[str, Any] = {"type": "object", "properties": properties}
+            if tool.required:
+                parameters["required"] = list(tool.required)
+
+            schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": tool.description,
+                        "parameters": parameters,
+                    },
+                }
+            )
+        return schemas
+
     async def execute_tool(
         self,
         tool_name: str,
@@ -263,6 +332,14 @@ class ToolRegistry:
         if tool_name == "edit_file" and "content" in args and ("target" not in args or "replacement" not in args):
             tool_name = "write_file"
             tool = self._tools["write_file"]
+
+        if "_json_parse_error" in args:
+            return ToolResult(
+                success=False,
+                tool_name=tool_name,
+                output="",
+                error=str(args["_json_parse_error"]),
+            )
 
         # Validate required arguments
         missing = [req for req in tool.required if req not in args or args[req] is None]
@@ -306,11 +383,12 @@ class ToolRegistry:
             )
         except Exception as exc:
             logger.exception("Tool '%s' raised exception: %s", tool_name, exc)
+            detail = str(exc).strip() or repr(exc)
             return ToolResult(
                 success=False,
                 tool_name=tool_name,
                 output="",
-                error=f"Tool execution error: {exc}",
+                error=f"Tool execution error ({type(exc).__name__}): {detail}",
             )
 
     def _normalize_arguments(self, tool_name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
@@ -389,11 +467,14 @@ class ToolRegistry:
             return ToolResult(success=False, tool_name="read_file", output="", error=str(exc))
 
     async def _tool_create_file(self, args: dict[str, Any]) -> ToolResult:
+        rel_path = str(args["path"])
         op_res = await self.file_tools.create_file(
-            path=str(args["path"]),
+            path=rel_path,
             content=str(args["content"]),
             description=args.get("description"),
-            require_approval=not self.auto_approve,
+            require_approval=self._requires_approval(
+                OperationType.CREATE_FILE, tool_name="create_file", relative_path=rel_path
+            ),
         )
         return ToolResult(
             success=op_res.success,
@@ -405,11 +486,14 @@ class ToolRegistry:
         )
 
     async def _tool_write_file(self, args: dict[str, Any]) -> ToolResult:
+        rel_path = str(args["path"])
         op_res = await self.file_tools.write_file(
-            path=str(args["path"]),
+            path=rel_path,
             content=str(args["content"]),
             description=args.get("description"),
-            require_approval=not self.auto_approve,
+            require_approval=self._requires_approval(
+                OperationType.EDIT_FILE, tool_name="write_file", relative_path=rel_path
+            ),
         )
         return ToolResult(
             success=op_res.success,
@@ -421,12 +505,15 @@ class ToolRegistry:
         )
 
     async def _tool_edit_file(self, args: dict[str, Any]) -> ToolResult:
+        rel_path = str(args["path"])
         op_res = await self.file_tools.edit_file(
-            path=str(args["path"]),
+            path=rel_path,
             target=str(args["target"]),
             replacement=str(args["replacement"]),
             description=args.get("description"),
-            require_approval=not self.auto_approve,
+            require_approval=self._requires_approval(
+                OperationType.EDIT_FILE, tool_name="edit_file", relative_path=rel_path
+            ),
         )
         return ToolResult(
             success=op_res.success,
@@ -438,10 +525,13 @@ class ToolRegistry:
         )
 
     async def _tool_delete_file(self, args: dict[str, Any]) -> ToolResult:
+        rel_path = str(args["path"])
         op_res = await self.file_tools.delete_file(
-            path=str(args["path"]),
+            path=rel_path,
             description=args.get("description"),
-            require_approval=not self.auto_approve,
+            require_approval=self._requires_approval(
+                OperationType.DELETE_FILE, tool_name="delete_file", relative_path=rel_path
+            ),
         )
         return ToolResult(
             success=op_res.success,
@@ -466,7 +556,9 @@ class ToolRegistry:
             command=cmd,
             description=f"Run Python script '{rel}'",
             operation_type=OperationType.EXECUTE_COMMAND,
-            require_approval=not self.auto_approve,
+            require_approval=self._requires_approval(
+                OperationType.EXECUTE_COMMAND, tool_name="run_python_file", relative_path=rel, command=cmd
+            ),
         )
         return ToolResult(
             success=op_res.success,
@@ -507,7 +599,9 @@ class ToolRegistry:
             command=cmd,
             description=f"Run automated tests ({cmd})",
             operation_type=OperationType.EXECUTE_COMMAND,
-            require_approval=not self.auto_approve,
+            require_approval=self._requires_approval(
+                OperationType.EXECUTE_COMMAND, tool_name="run_tests", command=cmd
+            ),
         )
 
         # Pytest exit code 5 means NO_TESTS_COLLECTED (valid syntax, 0 tests collected)
@@ -524,6 +618,46 @@ class ToolRegistry:
             approval_required=op_res.approval_required,
             approval_request=op_res.approval_request,
             error=None if is_success else msg,
+        )
+
+    async def _tool_run_checks(self, args: dict[str, Any]) -> ToolResult:
+        tool_kind = str(args.get("tool", "ruff")).strip().lower()
+        target = str(args.get("target", ".")).strip() or "."
+        resolved = resolve_safe_workspace_path(self.workspace_root, target)
+        rel = resolved.relative_to(self.workspace_root).as_posix() if resolved != self.workspace_root else "."
+        py_exe = self.command_runner.get_python_executable()
+
+        if tool_kind == "ruff":
+            cmd = f'"{py_exe}" -m ruff check "{rel}"'
+        elif tool_kind == "pytest":
+            cmd = f'"{py_exe}" -m pytest "{rel}" -q'
+        elif tool_kind == "py_compile":
+            cmd = f'"{py_exe}" -m py_compile "{rel}"'
+        elif tool_kind == "tsc":
+            cmd = "npx tsc --noEmit"
+        else:
+            return ToolResult(
+                success=False,
+                tool_name="run_checks",
+                output="",
+                error=f"Unsupported check tool '{tool_kind}'. Use 'ruff', 'pytest', 'py_compile', or 'tsc'.",
+            )
+
+        op_res, _ = await self.command_runner.propose_command(
+            command=cmd,
+            description=f"Run check '{tool_kind}' on '{rel}'",
+            operation_type=OperationType.EXECUTE_COMMAND,
+            require_approval=self._requires_approval(
+                OperationType.EXECUTE_COMMAND, tool_name="run_checks", relative_path=rel, command=cmd
+            ),
+        )
+        return ToolResult(
+            success=op_res.success,
+            tool_name="run_checks",
+            output=op_res.message,
+            approval_required=op_res.approval_required,
+            approval_request=op_res.approval_request,
+            error=None if op_res.success else op_res.message,
         )
 
     async def _tool_inspect_project(self, _args: dict[str, Any]) -> ToolResult:
@@ -583,7 +717,9 @@ class ToolRegistry:
             command=cmd,
             description=f"Install dependencies via {manager}: {pkg_str}",
             operation_type=OperationType.INSTALL_DEPENDENCY,
-            require_approval=not self.auto_approve,
+            require_approval=self._requires_approval(
+                OperationType.INSTALL_DEPENDENCY, tool_name="install_dependencies", command=cmd
+            ),
         )
         return ToolResult(
             success=op_res.success,

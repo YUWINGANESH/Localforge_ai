@@ -3,11 +3,12 @@ import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.config.settings import Settings, get_settings
 from app.context.context_builder import CompactContextBuilder
 from app.context.file_reader import FileAccessError, SafeFileReader, SecurityPathViolationError
-from app.context.scanner import WorkspaceScanner
+from app.context.scanner import get_cached_project_summary
 from app.context.search import CodeSearchEngine
 from app.schemas.context import (
     BuildContextRequest,
@@ -31,12 +32,20 @@ def get_effective_workspace_path(settings: Settings = Depends(get_settings)) -> 
 async def get_project_summary(
     refresh: bool = Query(False, description="Whether to bypass cache and re-scan"),
     workspace_root: Path = Depends(get_effective_workspace_path),
+    settings: Settings = Depends(get_settings),
 ) -> ProjectSummary:
     """
     Scan and return structural and technological summary of the workspace.
+
+    Scans are cached briefly and executed off the event loop so a large repository
+    does not stall streaming chat or health checks.
     """
-    scanner = WorkspaceScanner(workspace_root)
-    return scanner.scan()
+    return await run_in_threadpool(
+        get_cached_project_summary,
+        workspace_root,
+        settings.workspace_scan_cache_seconds,
+        refresh,
+    )
 
 
 @router.post("/search", response_model=SearchResponse)
@@ -48,7 +57,8 @@ async def search_codebase(
     Perform fast search across the workspace by text, regex, filename, or symbol.
     """
     engine = CodeSearchEngine(workspace_root)
-    return engine.search(
+    return await run_in_threadpool(
+        engine.search,
         query=payload.query,
         search_type=payload.search_type,
         file_extensions=payload.file_extensions,
@@ -69,7 +79,12 @@ async def read_workspace_file(
     """
     reader = SafeFileReader(workspace_root)
     try:
-        return reader.read_file(target_path=path, start_line=start_line, end_line=end_line)
+        return await run_in_threadpool(
+            reader.read_file,
+            target_path=path,
+            start_line=start_line,
+            end_line=end_line,
+        )
     except SecurityPathViolationError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except FileNotFoundError as exc:
@@ -82,12 +97,14 @@ async def read_workspace_file(
 async def build_compact_context(
     payload: BuildContextRequest,
     workspace_root: Path = Depends(get_effective_workspace_path),
+    settings: Settings = Depends(get_settings),
 ) -> CompactContextResponse:
     """
     Build a compact context block for the given user objective, within token budgets.
     """
-    builder = CompactContextBuilder(workspace_root)
-    return builder.build_context(
+    builder = CompactContextBuilder(workspace_root, settings.workspace_scan_cache_seconds)
+    return await run_in_threadpool(
+        builder.build_context,
         user_query=payload.user_query,
         max_tokens=payload.max_tokens,
     )

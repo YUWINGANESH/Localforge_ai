@@ -77,6 +77,71 @@ class SQLiteStore:
                     completed_tasks_json TEXT,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS swarms (
+                    swarm_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL,
+                    workspace_root TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    coordinator_model TEXT NOT NULL,
+                    steps_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_swarms_session ON swarms(session_id, updated_at);
+
+                CREATE TABLE IF NOT EXISTS swarm_members (
+                    swarm_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    workspace_mode TEXT NOT NULL,
+                    workspace_path TEXT NOT NULL,
+                    branch_name TEXT,
+                    brief TEXT NOT NULL,
+                    error TEXT,
+                    tokens_in INTEGER DEFAULT 0,
+                    tokens_out INTEGER DEFAULT 0,
+                    cost_usd REAL DEFAULT 0.0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (swarm_id, name),
+                    FOREIGN KEY(swarm_id) REFERENCES swarms(swarm_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS swarm_board (
+                    id TEXT PRIMARY KEY,
+                    swarm_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    sender TEXT NOT NULL,
+                    mentions_json TEXT NOT NULL,
+                    refs_json TEXT NOT NULL,
+                    reply_to_seq INTEGER,
+                    content TEXT NOT NULL,
+                    is_done INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(swarm_id, seq),
+                    FOREIGN KEY(swarm_id) REFERENCES swarms(swarm_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_swarm_board_seq ON swarm_board(swarm_id, seq);
+
+                CREATE TABLE IF NOT EXISTS swarm_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    swarm_id TEXT NOT NULL,
+                    member_name TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(swarm_id) REFERENCES swarms(swarm_id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_swarm_logs_member ON swarm_logs(swarm_id, member_name, id);
                 """
             )
             self._conn.commit()
@@ -311,6 +376,297 @@ class SQLiteStore:
             else:
                 self._conn.execute("DELETE FROM project_memory")
             self._conn.commit()
+
+    # ---------------- Swarm Persistence ----------------
+
+    def create_swarm(
+        self,
+        swarm_id: str,
+        session_id: str,
+        title: str,
+        goal: str,
+        workspace_root: str,
+        coordinator_model: str,
+        status: str = "running",
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO swarms (
+                    swarm_id, session_id, title, goal, workspace_root,
+                    status, coordinator_model, steps_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (swarm_id, session_id, title, goal, workspace_root, status, coordinator_model, "[]", now, now),
+            )
+            self._conn.commit()
+
+    def update_swarm(
+        self,
+        swarm_id: str,
+        *,
+        title: str | None = None,
+        status: str | None = None,
+        steps: list[dict[str, Any]] | None = None,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            row = self._conn.execute("SELECT title, status, steps_json FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
+            if not row:
+                return
+            self._conn.execute(
+                """
+                UPDATE swarms
+                SET title = ?, status = ?, steps_json = ?, updated_at = ?
+                WHERE swarm_id = ?
+                """,
+                (
+                    title if title is not None else row["title"],
+                    status if status is not None else row["status"],
+                    json.dumps(steps) if steps is not None else row["steps_json"],
+                    now,
+                    swarm_id,
+                ),
+            )
+            self._conn.commit()
+
+    def get_swarm(self, swarm_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM swarms WHERE swarm_id = ?", (swarm_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["steps"] = json.loads(d.pop("steps_json") or "[]")
+            return d
+
+    def list_swarms(self, session_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            if session_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM swarms WHERE session_id = ? ORDER BY updated_at DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM swarms ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["steps"] = json.loads(d.pop("steps_json") or "[]")
+                out.append(d)
+            return out
+
+    def upsert_swarm_member(
+        self,
+        swarm_id: str,
+        name: str,
+        *,
+        role: str,
+        model: str,
+        provider: str,
+        status: str,
+        workspace_mode: str,
+        workspace_path: str,
+        branch_name: str | None = None,
+        brief: str = "",
+        error: str | None = None,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO swarm_members (
+                    swarm_id, name, role, model, provider, status,
+                    workspace_mode, workspace_path, branch_name, brief, error,
+                    tokens_in, tokens_out, cost_usd, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(swarm_id, name) DO UPDATE SET
+                    role = excluded.role,
+                    model = excluded.model,
+                    provider = excluded.provider,
+                    status = excluded.status,
+                    workspace_mode = excluded.workspace_mode,
+                    workspace_path = excluded.workspace_path,
+                    branch_name = COALESCE(excluded.branch_name, swarm_members.branch_name),
+                    brief = CASE WHEN excluded.brief != '' THEN excluded.brief ELSE swarm_members.brief END,
+                    error = excluded.error,
+                    tokens_in = excluded.tokens_in,
+                    tokens_out = excluded.tokens_out,
+                    cost_usd = excluded.cost_usd,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    swarm_id,
+                    name,
+                    role,
+                    model,
+                    provider,
+                    status,
+                    workspace_mode,
+                    workspace_path,
+                    branch_name,
+                    brief,
+                    error,
+                    tokens_in,
+                    tokens_out,
+                    cost_usd,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def get_swarm_members(self, swarm_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM swarm_members WHERE swarm_id = ? ORDER BY created_at ASC",
+                (swarm_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_swarm_member(self, swarm_id: str, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM swarm_members WHERE swarm_id = ? AND name = ?",
+                (swarm_id, name),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def append_swarm_board_message(
+        self,
+        msg_id: str,
+        swarm_id: str,
+        sender: str,
+        mentions: list[str],
+        refs: list[int],
+        content: str,
+        *,
+        reply_to_seq: int | None = None,
+        is_done: bool = False,
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM swarm_board WHERE swarm_id = ?",
+                (swarm_id,),
+            ).fetchone()
+            next_seq = int(row["max_seq"]) + 1
+            self._conn.execute(
+                """
+                INSERT INTO swarm_board (
+                    id, swarm_id, seq, sender, mentions_json, refs_json,
+                    reply_to_seq, content, is_done, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_id,
+                    swarm_id,
+                    next_seq,
+                    sender,
+                    json.dumps(mentions),
+                    json.dumps(refs),
+                    reply_to_seq,
+                    content,
+                    1 if is_done else 0,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            return {
+                "id": msg_id,
+                "swarm_id": swarm_id,
+                "seq": next_seq,
+                "sender": sender,
+                "mentions": mentions,
+                "refs": refs,
+                "reply_to_seq": reply_to_seq,
+                "content": content,
+                "is_done": is_done,
+                "created_at": now,
+            }
+
+    def read_swarm_board(self, swarm_id: str, since_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM swarm_board
+                WHERE swarm_id = ? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (swarm_id, since_seq, limit),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["mentions"] = json.loads(d.pop("mentions_json") or "[]")
+                d["refs"] = json.loads(d.pop("refs_json") or "[]")
+                d["is_done"] = bool(d["is_done"])
+                out.append(d)
+            return out
+
+    def append_swarm_log(
+        self,
+        swarm_id: str,
+        member_name: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        now = datetime.now(UTC).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO swarm_logs (swarm_id, member_name, event_type, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (swarm_id, member_name, event_type, json.dumps(payload), now),
+            )
+            self._conn.commit()
+
+    def get_swarm_logs(
+        self,
+        swarm_id: str,
+        member_name: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if member_name:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, swarm_id, member_name, event_type, payload_json, created_at
+                    FROM swarm_logs
+                    WHERE swarm_id = ? AND member_name = ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (swarm_id, member_name, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, swarm_id, member_name, event_type, payload_json, created_at
+                    FROM swarm_logs
+                    WHERE swarm_id = ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (swarm_id, limit),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["payload"] = json.loads(d.pop("payload_json") or "{}")
+                out.append(d)
+            return out
 
 
 _global_store: SQLiteStore | None = None

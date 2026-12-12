@@ -2,6 +2,8 @@
 import json
 import logging
 import os
+import threading
+import time
 from pathlib import Path
 
 from app.schemas.context import DependencyInfo, ProjectSummary
@@ -313,3 +315,37 @@ class WorkspaceScanner:
             lines.append(f"  └── ... (+{len(files) - max_entries} more files)")
 
         return "\n".join(lines)
+
+# ---------------- Cached scanning ----------------
+# Every chat message used to re-walk the whole workspace. A short TTL cache removes
+# that repeated I/O from the request path without serving stale results for long.
+_summary_cache: dict[str, tuple[float, ProjectSummary]] = {}
+_summary_cache_lock = threading.Lock()
+
+
+def invalidate_workspace_cache(workspace_root: Path | None = None) -> None:
+    """Drop cached summaries after file mutations (or entirely when root is None)."""
+    with _summary_cache_lock:
+        if workspace_root is None:
+            _summary_cache.clear()
+        else:
+            _summary_cache.pop(str(Path(workspace_root).resolve()), None)
+
+
+def get_cached_project_summary(
+    workspace_root: Path,
+    ttl_seconds: float = 20.0,
+    force_refresh: bool = False,
+) -> ProjectSummary:
+    """Return a cached ProjectSummary when fresh, otherwise scan and cache it."""
+    key = str(Path(workspace_root).resolve())
+    if not force_refresh:
+        with _summary_cache_lock:
+            hit = _summary_cache.get(key)
+        if hit is not None and (time.monotonic() - hit[0]) < ttl_seconds:
+            return hit[1]
+
+    summary = WorkspaceScanner(Path(workspace_root)).scan()
+    with _summary_cache_lock:
+        _summary_cache[key] = (time.monotonic(), summary)
+    return summary

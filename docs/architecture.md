@@ -18,7 +18,8 @@ LocalForge-AI 2.0 is an autonomous, local-first software engineering assistant f
 |                       FASTAPI LOCAL BACKEND (Python 3.13)                         |
 |                                                                                   |
 |  +-----------------------------------------------------------------------------+  |
-|  | API Layer: /health, /api/models, /api/chat, /api/tasks, /api/approvals       |  |
+|  | API Layer: /health, /api/models, /api/assistant (auto chat+agent),           |  |
+|  |            /api/chat, /api/context, /api/approvals, /api/memory, /api/settings |  |
 |  +-----------------------------------------------------------------------------+  |
 |                                        |                                          |
 |  +-------------------------------------v---------------------------------------+  |

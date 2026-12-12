@@ -25,4 +25,5 @@ npm run watch
 ## Architecture Principles
 1. **Never send entire repositories to the LLM**: Use the Codebase Engine to extract compact context.
 2. **Never execute destructive actions silently**: File edits, file creations, file deletions, and terminal executions must be gated through approval.
-3. **No Infinite Loops**: ReAct reasoning loops are strictly bounded (max 8 iterations, max 3 repair attempts).
+3. **No Infinite Loops**: ReAct reasoning loops are strictly bounded (default 16 iterations, 4 repair attempts, both configurable).
+4. **Keep inference on the GPU**: Prefer models whose weights fit VRAM, keep `num_ctx` small, and send `think=false` to reasoning models. See [performance.md](performance.md).
