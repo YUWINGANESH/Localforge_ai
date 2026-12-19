@@ -96,7 +96,7 @@ class SafeFileReader:
         actual_start = max(1, start_line or 1)
         actual_end = min(total_lines, end_line or total_lines)
 
-        if actual_start > total_lines:
+        if actual_start > total_lines or actual_end < actual_start:
             slice_lines = []
         else:
             slice_lines = lines[actual_start - 1 : actual_end]

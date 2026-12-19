@@ -66,6 +66,7 @@ class SQLiteStore:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_task_session ON task_memory(session_id, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_task_workspace ON task_memory(workspace_root, updated_at);
 
                 CREATE TABLE IF NOT EXISTS project_memory (
                     workspace_root TEXT PRIMARY KEY,
@@ -77,6 +78,24 @@ class SQLiteStore:
                     completed_tasks_json TEXT,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS episodic_memory (
+                    id TEXT PRIMARY KEY,
+                    workspace_root TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    tags_json TEXT NOT NULL,
+                    file_paths_json TEXT NOT NULL,
+                    source_swarm_id TEXT,
+                    hit_count INTEGER DEFAULT 1,
+                    confidence REAL DEFAULT 1.0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(workspace_root, kind, title)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_episodic_workspace ON episodic_memory(workspace_root, kind, updated_at);
 
                 CREATE TABLE IF NOT EXISTS swarms (
                     swarm_id TEXT PRIMARY KEY,
@@ -305,6 +324,45 @@ class SQLiteStore:
                 })
             return results
 
+    def get_tasks_by_workspace(self, workspace_root: str, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM task_memory
+                WHERE workspace_root = ?
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (workspace_root, limit),
+            ).fetchall()
+            results = []
+            for r in rows:
+                d = dict(r)
+                results.append({
+                    "task_id": d["task_id"],
+                    "session_id": d["session_id"],
+                    "workspace_root": d["workspace_root"],
+                    "objective": d["objective"],
+                    "plan": json.loads(d["plan_json"]) if d["plan_json"] else None,
+                    "completed_steps": json.loads(d["completed_steps_json"] or "[]"),
+                    "failed_steps": json.loads(d["failed_steps_json"] or "[]"),
+                    "pending_tasks": json.loads(d["pending_tasks_json"] or "[]"),
+                    "referenced_files": json.loads(d["referenced_files_json"] or "[]"),
+                    "status": d["status"],
+                    "created_at": d["created_at"],
+                    "updated_at": d["updated_at"],
+                })
+            return results
+
+    def delete_tasks_by_workspace(self, workspace_root: str | None = None) -> int:
+        with self._lock:
+            if workspace_root:
+                cur = self._conn.execute("DELETE FROM task_memory WHERE workspace_root = ?", (workspace_root,))
+            else:
+                cur = self._conn.execute("DELETE FROM task_memory")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     # ---------------- Level 3: Project Memory ----------------
 
     def upsert_project_memory(
@@ -376,6 +434,132 @@ class SQLiteStore:
             else:
                 self._conn.execute("DELETE FROM project_memory")
             self._conn.commit()
+
+    # ---------------- Level 4: Episodic Memory ----------------
+
+    @staticmethod
+    def _deserialize_episode(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        return {
+            "id": d["id"],
+            "workspace_root": d["workspace_root"],
+            "kind": d["kind"],
+            "title": d["title"],
+            "detail": d["detail"],
+            "tags": json.loads(d["tags_json"] or "[]"),
+            "file_paths": json.loads(d["file_paths_json"] or "[]"),
+            "source_swarm_id": d["source_swarm_id"],
+            "hit_count": int(d["hit_count"] or 1),
+            "confidence": float(d["confidence"] if d["confidence"] is not None else 1.0),
+            "created_at": d["created_at"],
+            "updated_at": d["updated_at"],
+        }
+
+    def upsert_episode(
+        self,
+        episode_id: str,
+        workspace_root: str,
+        kind: str,
+        title: str,
+        detail: str,
+        tags: list[str] | None = None,
+        file_paths: list[str] | None = None,
+        source_swarm_id: str | None = None,
+        confidence: float = 1.0,
+    ) -> dict[str, Any]:
+        now = datetime.now(UTC).isoformat()
+        clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        clean_paths = [str(p).strip().replace("\\", "/") for p in (file_paths or []) if str(p).strip()]
+        with self._lock:
+            existing = self._conn.execute(
+                """
+                SELECT tags_json, file_paths_json FROM episodic_memory
+                WHERE workspace_root = ? AND kind = ? AND title = ?
+                """,
+                (workspace_root, kind, title),
+            ).fetchone()
+            if existing:
+                merged_tags = list(dict.fromkeys(json.loads(existing["tags_json"] or "[]") + clean_tags))[:20]
+                merged_paths = list(dict.fromkeys(json.loads(existing["file_paths_json"] or "[]") + clean_paths))[:30]
+            else:
+                merged_tags = list(dict.fromkeys(clean_tags))[:20]
+                merged_paths = list(dict.fromkeys(clean_paths))[:30]
+
+            self._conn.execute(
+                """
+                INSERT INTO episodic_memory (
+                    id, workspace_root, kind, title, detail, tags_json,
+                    file_paths_json, source_swarm_id, hit_count, confidence,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                ON CONFLICT(workspace_root, kind, title) DO UPDATE SET
+                    detail = excluded.detail,
+                    tags_json = excluded.tags_json,
+                    file_paths_json = excluded.file_paths_json,
+                    source_swarm_id = COALESCE(excluded.source_swarm_id, episodic_memory.source_swarm_id),
+                    hit_count = episodic_memory.hit_count + 1,
+                    confidence = MAX(episodic_memory.confidence, excluded.confidence),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    episode_id,
+                    workspace_root,
+                    kind,
+                    title,
+                    detail,
+                    json.dumps(merged_tags),
+                    json.dumps(merged_paths),
+                    source_swarm_id,
+                    float(confidence),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                """
+                SELECT * FROM episodic_memory
+                WHERE workspace_root = ? AND kind = ? AND title = ?
+                """,
+                (workspace_root, kind, title),
+            ).fetchone()
+            return self._deserialize_episode(row)
+
+    def query_episodes(
+        self,
+        workspace_root: str | None = None,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM episodic_memory WHERE 1=1"
+        params: list[Any] = []
+        if workspace_root:
+            sql += " AND workspace_root = ?"
+            params.append(workspace_root)
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        sql += " ORDER BY updated_at DESC, hit_count DESC LIMIT ?"
+        params.append(max(1, limit))
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [self._deserialize_episode(r) for r in rows]
+
+    def delete_episodes(
+        self,
+        workspace_root: str | None = None,
+        episode_id: str | None = None,
+    ) -> int:
+        with self._lock:
+            if episode_id:
+                cur = self._conn.execute("DELETE FROM episodic_memory WHERE id = ?", (episode_id,))
+            elif workspace_root:
+                cur = self._conn.execute("DELETE FROM episodic_memory WHERE workspace_root = ?", (workspace_root,))
+            else:
+                cur = self._conn.execute("DELETE FROM episodic_memory")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
 
     # ---------------- Swarm Persistence ----------------
 
@@ -594,17 +778,14 @@ class SQLiteStore:
                 "created_at": now,
             }
 
-    def read_swarm_board(self, swarm_id: str, since_seq: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+    def read_swarm_board(self, swarm_id: str, since_seq: int = 0, limit: int | None = 200) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM swarm_board WHERE swarm_id = ? AND seq > ? ORDER BY seq ASC"
+        params: list[Any] = [swarm_id, since_seq]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT * FROM swarm_board
-                WHERE swarm_id = ? AND seq > ?
-                ORDER BY seq ASC
-                LIMIT ?
-                """,
-                (swarm_id, since_seq, limit),
-            ).fetchall()
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
@@ -636,31 +817,22 @@ class SQLiteStore:
         self,
         swarm_id: str,
         member_name: str | None = None,
-        limit: int = 200,
+        limit: int | None = 200,
     ) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT id, swarm_id, member_name, event_type, payload_json, created_at "
+            "FROM swarm_logs WHERE swarm_id = ?"
+        )
+        params: list[Any] = [swarm_id]
+        if member_name:
+            sql += " AND member_name = ?"
+            params.append(member_name)
+        sql += " ORDER BY id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._lock:
-            if member_name:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, swarm_id, member_name, event_type, payload_json, created_at
-                    FROM swarm_logs
-                    WHERE swarm_id = ? AND member_name = ?
-                    ORDER BY id ASC
-                    LIMIT ?
-                    """,
-                    (swarm_id, member_name, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT id, swarm_id, member_name, event_type, payload_json, created_at
-                    FROM swarm_logs
-                    WHERE swarm_id = ?
-                    ORDER BY id ASC
-                    LIMIT ?
-                    """,
-                    (swarm_id, limit),
-                ).fetchall()
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
             out = []
             for r in rows:
                 d = dict(r)

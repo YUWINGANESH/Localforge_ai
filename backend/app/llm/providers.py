@@ -37,7 +37,7 @@ CLOUD_MODEL_CATALOG: dict[str, list[ModelSpec]] = {
             id="deepseek-chat",
             provider="deepseek",
             display_name="DeepSeek Chat (V3)",
-            context_window=65536,
+            context_window=1000000,
             supports_tools=True,
             supports_thinking=False,
             input_cost_per_1m=0.27,
@@ -48,7 +48,7 @@ CLOUD_MODEL_CATALOG: dict[str, list[ModelSpec]] = {
             id="deepseek-reasoner",
             provider="deepseek",
             display_name="DeepSeek Reasoner (R1)",
-            context_window=65536,
+            context_window=1000000,
             supports_tools=True,
             supports_thinking=True,
             input_cost_per_1m=0.55,
@@ -203,6 +203,31 @@ def find_model_spec(provider: str, model: str) -> ModelSpec | None:
         if spec.id == model:
             return spec
     return None
+
+
+def get_model_context_window(provider: str, model: str, fallback: int = 1000000) -> int:
+    """Return the context window for a catalogued model, falling back cleanly for Ollama vs cloud models."""
+    pid = (provider or "").strip().lower()
+    mid = (model or "").strip()
+    if pid and mid:
+        spec = find_model_spec(pid, mid)
+        if spec is not None:
+            return spec.context_window
+    if not pid and mid:
+        for specs in CLOUD_MODEL_CATALOG.values():
+            for spec in specs:
+                if spec.id == mid:
+                    return spec.context_window
+    if pid == "ollama" or (not pid and ":" in mid):
+        return fallback
+    lower_mid = mid.lower()
+    if pid == "deepseek" or lower_mid.startswith("deepseek-"):
+        return 1000000
+    if pid == "gemini" or lower_mid.startswith("gemini-"):
+        return 1048576
+    if pid in CLOUD_MODEL_CATALOG and CLOUD_MODEL_CATALOG[pid]:
+        return CLOUD_MODEL_CATALOG[pid][0].context_window
+    return fallback
 
 
 def _raise_for_http_status(provider: str, status_code: int, body_text: str, headers: httpx.Headers | None = None) -> None:
@@ -378,7 +403,7 @@ class OpenAICompatibleProvider(_PooledHTTPMixin, BaseLLMProvider):
     @staticmethod
     def _format_messages(messages: list[dict[str, Any]], model_name: str) -> list[dict[str, Any]]:
         formatted: list[dict[str, Any]] = []
-        is_reasoner = "reasoner" in model_name.lower()
+        is_reasoner = "reasoner" in (model_name or "").lower()
         for msg in messages:
             role = msg.get("role", "user")
             out: dict[str, Any] = {"role": role, "content": msg.get("content") or ""}
@@ -394,8 +419,9 @@ class OpenAICompatibleProvider(_PooledHTTPMixin, BaseLLMProvider):
                         "function": {"name": fn.get("name", ""), "arguments": args_str},
                     })
                 out["tool_calls"] = tc_list
-                if is_reasoner and msg.get("reasoning_content") is not None:
-                    out["reasoning_content"] = msg["reasoning_content"]
+                if is_reasoner:
+                    rc = msg.get("reasoning_content")
+                    out["reasoning_content"] = "" if rc is None else rc
                 if not out["content"]:
                     out["content"] = None
             elif role == "tool":

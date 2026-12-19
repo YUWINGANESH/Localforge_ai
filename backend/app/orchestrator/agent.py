@@ -9,9 +9,11 @@ from typing import Any
 from app.config.settings import Settings, get_settings
 from app.context.context_builder import CompactContextBuilder
 from app.llm.ollama_client import OllamaClient, get_ollama_client
+from app.llm.providers import get_model_context_window
 from app.llm.router import LLMRouter
 from app.memory.project_memory import MemoryService, get_memory_service
 from app.orchestrator.parser import extract_live_thought, parse_step_decision, parse_task_plan
+from app.orchestrator.tool_helpers import check_context_warning, estimate_messages_tokens
 from app.schemas.agent import (
     AgentPhase,
     CompletionReport,
@@ -82,7 +84,9 @@ class AgentOrchestrator:
         """
         Execute autonomous coding task and stream SSE progress, plans, approvals, and reports.
         """
-        _, target_model = self.llm.resolve_target(model=model)
+        provider_id, target_model = self.llm.resolve_target(model=model)
+        context_window = get_model_context_window(provider_id, target_model, self.settings.context_window)
+        last_warning_level: str | None = None
         task_id = self.memory_service.start_task(session_id, str(self.workspace_root), prompt)
 
         # Track real verified outcomes for final report integrity
@@ -149,6 +153,17 @@ class AgentOrchestrator:
                     "content": f"WORKSPACE CONTEXT:\n{compact_ctx.context_text}{mem_section}\n\nUSER TASK:\n{prompt}",
                 },
             ]
+
+            plan_warn = check_context_warning(
+                estimate_messages_tokens(plan_messages),
+                context_window,
+                last_level=last_warning_level,
+                model=target_model,
+                source="agent",
+            )
+            if plan_warn:
+                last_warning_level = plan_warn["level"]
+                yield _sse_event("context_warning", plan_warn)
 
             accumulated_plan_text = ""
             last_plan_thought = ""
@@ -268,6 +283,17 @@ class AgentOrchestrator:
                     trimmed_conv = conversation[:2] + [{"role": "user", "content": progress_note}] + conversation[-6:]
                 else:
                     trimmed_conv = conversation
+
+                step_warn = check_context_warning(
+                    estimate_messages_tokens(trimmed_conv),
+                    context_window,
+                    last_level=last_warning_level,
+                    model=target_model,
+                    source="agent",
+                )
+                if step_warn:
+                    last_warning_level = step_warn["level"]
+                    yield _sse_event("context_warning", step_warn)
 
                 accumulated_decision_text = ""
                 last_step_thought = ""

@@ -85,3 +85,5 @@ async def test_live_agent_build_test_repair(tmp_path: Path):
     assert test_file.exists(), "Expected test_math_ops.py to be created"
     assert len(report_data.get("tests_performed", [])) >= 1, "Expected run_tests execution recorded"
 
+
+pytestmark = pytest.mark.live

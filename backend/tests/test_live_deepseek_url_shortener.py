@@ -120,3 +120,6 @@ async def test_live_deepseek_url_shortener_swarm(tmp_path: Path):
     print("Pytest result:\n" + py_run.stdout)
     print("Report Summary:\n" + summary)
     store.close()
+
+
+pytestmark = pytest.mark.live

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal
 
 from app.schemas.approval import OperationType
@@ -20,6 +21,39 @@ _RISKY_COMMAND_RE = re.compile(
 )
 
 _SAFE_DEV_TOOLS = frozenset({"run_tests", "run_checks"})
+_TEMP_PROBE_PREFIXES = ("_tmp_", "_probe_")
+_TEMP_PROBE_SUFFIXES = frozenset({".py", ".tmp"})
+
+
+def is_temp_probe_path(relative_path: str | None) -> bool:
+    """Return True if relative_path is a safe, non-sensitive temp probe file (_tmp_*/_probe_*.{py,tmp})."""
+    if not relative_path or not isinstance(relative_path, str):
+        return False
+    raw = relative_path.strip()
+    if not raw or "\x00" in raw:
+        return False
+
+    # Reject absolute paths across POSIX and Windows forms
+    if raw.startswith(("/", "\\")) or PureWindowsPath(raw).drive or Path(raw).is_absolute():
+        return False
+
+    norm = raw.replace("\\", "/")
+    if norm.endswith("/") or PurePosixPath(norm).is_absolute():
+        return False
+
+    parts = [part for part in norm.split("/") if part and part != "."]
+    if not parts or any(part == ".." for part in parts):
+        return False
+
+    # Sensitive path check always takes precedence over temp-probe auto-approval
+    if _SENSITIVE_PATH_RE.search(raw) or _SENSITIVE_PATH_RE.search(norm):
+        return False
+    if any(_SENSITIVE_PATH_RE.search(part) for part in parts):
+        return False
+
+    name = PurePosixPath(norm).name
+    suffix = PurePosixPath(norm).suffix.lower()
+    return name.startswith(_TEMP_PROBE_PREFIXES) and suffix in _TEMP_PROBE_SUFFIXES
 
 
 def resolve_approval_mode(
@@ -68,10 +102,15 @@ def should_require_approval(
     if is_conflict:
         return True
 
-    if operation in {OperationType.DELETE_FILE, OperationType.INSTALL_DEPENDENCY}:
+    if relative_path and _SENSITIVE_PATH_RE.search(relative_path.strip()):
         return True
 
-    if relative_path and _SENSITIVE_PATH_RE.search(relative_path.strip()):
+    if operation == OperationType.DELETE_FILE:
+        if is_temp_probe_path(relative_path):
+            return False
+        return True
+
+    if operation == OperationType.INSTALL_DEPENDENCY:
         return True
 
     if operation == OperationType.EXECUTE_COMMAND:

@@ -27,6 +27,89 @@ export interface UsageStats {
     cache_hit_rate?: number;
     total_tokens: number;
     cost_usd: number;
+    context_window?: number;
+}
+
+export interface ContextWarningPayload {
+    level: 'warning' | 'critical';
+    input_tokens: number;
+    context_window: number;
+    usage_pct: number;
+    model: string;
+    source: string;
+    message: string;
+}
+
+export const MODEL_CONTEXT_WINDOWS: Record<string, number> = {
+    'deepseek-chat': 1000000,
+    'deepseek-reasoner': 1000000,
+    'gemini-2.5-flash': 1048576,
+    'gemini-2.5-pro': 1048576,
+    'gemini-2.0-flash': 1048576,
+    'gpt-4.1': 1047576,
+    'gpt-4.1-mini': 1047576,
+    'o4-mini': 200000,
+    'claude-sonnet-4-20250514': 200000,
+    'claude-3-7-sonnet-latest': 200000,
+    'claude-3-5-haiku-latest': 200000,
+    'deepseek/deepseek-chat-v3-0324': 128000,
+    'anthropic/claude-sonnet-4': 200000,
+    'google/gemini-2.5-flash': 1048576,
+    'openai/gpt-4.1-mini': 1047576,
+};
+
+export function getModelContextWindow(provider?: string, model?: string, fallback = 1000000): number {
+    const rawModel = (model || '').trim();
+    const prov = (provider || '').trim().toLowerCase();
+    const cleanModel = rawModel.includes(':') && prov !== 'ollama'
+        ? rawModel.slice(rawModel.indexOf(':') + 1).trim()
+        : rawModel;
+    if (cleanModel && MODEL_CONTEXT_WINDOWS[cleanModel] !== undefined) {
+        return MODEL_CONTEXT_WINDOWS[cleanModel];
+    }
+    if (rawModel && MODEL_CONTEXT_WINDOWS[rawModel] !== undefined) {
+        return MODEL_CONTEXT_WINDOWS[rawModel];
+    }
+    if (prov === 'ollama' || (!prov && rawModel.includes(':'))) {
+        return fallback;
+    }
+    if (prov === 'deepseek' || cleanModel.toLowerCase().startsWith('deepseek-')) {
+        return 1000000;
+    }
+    if (prov === 'gemini' || cleanModel.toLowerCase().startsWith('gemini-')) {
+        return 1048576;
+    }
+    return fallback;
+}
+
+export function computeContextWarning(
+    inputTokens: number,
+    contextWindow: number,
+    model = '',
+    source = 'chat'
+): ContextWarningPayload | null {
+    if (!Number.isFinite(contextWindow) || contextWindow <= 0 || !Number.isFinite(inputTokens) || inputTokens <= 0) {
+        return null;
+    }
+    const ratio = inputTokens / contextWindow;
+    if (ratio < 0.75) {
+        return null;
+    }
+    const level: 'warning' | 'critical' = ratio >= 0.9 ? 'critical' : 'warning';
+    const usagePct = Math.round(ratio * 1000) / 10;
+    const modelLabel = model ? ` (${model})` : '';
+    const message = level === 'critical'
+        ? `Context window${modelLabel} is ${usagePct}% full (${inputTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens). Start a new conversation now to avoid truncation or tool loops.`
+        : `Context window${modelLabel} is ${usagePct}% full (${inputTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens). Start a new conversation soon to avoid truncation or loops.`;
+    return {
+        level,
+        input_tokens: inputTokens,
+        context_window: contextWindow,
+        usage_pct: usagePct,
+        model,
+        source,
+        message,
+    };
 }
 
 export interface HealthResponse {
@@ -147,6 +230,23 @@ export interface SwarmLogEntry {
     event_type: string;
     payload: Record<string, any>;
     created_at: string;
+}
+
+export type SwarmLogExportMode = 'single' | 'split';
+export type SwarmLogExportFormat = 'json' | 'markdown';
+export type SwarmLogFilterMode = 'raw' | 'important';
+
+export interface SwarmLogExportOptions {
+    mode?: SwarmLogExportMode;
+    format?: SwarmLogExportFormat;
+    member?: string;
+    filter?: SwarmLogFilterMode;
+}
+
+export interface SwarmLogExportResult {
+    data: Uint8Array;
+    filename: string;
+    contentType: string;
 }
 
 export class BackendService {
@@ -278,6 +378,8 @@ export class BackendService {
         callbacks: {
             onStart?: (model: string) => void;
             onToken: (token: string) => void;
+            onUsage?: (usage: UsageStats) => void;
+            onContextWarning?: (warning: ContextWarningPayload) => void;
             onDone: (fullText: string) => void;
             onError: (error: string) => void;
         },
@@ -350,9 +452,26 @@ export class BackendService {
                             const parsed = JSON.parse(dataStr);
                             callbacks.onToken(parsed.token || '');
                         } catch {}
+                    } else if (eventType === 'usage' && dataStr) {
+                        try {
+                            const parsed = JSON.parse(dataStr);
+                            if (callbacks.onUsage) {
+                                callbacks.onUsage(parsed as UsageStats);
+                            }
+                        } catch {}
+                    } else if (eventType === 'context_warning' && dataStr) {
+                        try {
+                            const parsed = JSON.parse(dataStr);
+                            if (callbacks.onContextWarning) {
+                                callbacks.onContextWarning(parsed as ContextWarningPayload);
+                            }
+                        } catch {}
                     } else if (eventType === 'done' && dataStr) {
                         try {
                             const parsed = JSON.parse(dataStr);
+                            if (parsed.usage && callbacks.onUsage) {
+                                callbacks.onUsage(parsed.usage as UsageStats);
+                            }
                             callbacks.onDone(parsed.full_text || '');
                         } catch {}
                     } else if (eventType === 'error' && dataStr) {
@@ -719,6 +838,79 @@ export class BackendService {
         }
     }
 
+    private _parseContentDispositionFilename(headerValue: string | null): string | null {
+        if (!headerValue) return null;
+        const utf8Match = /filename\*=UTF-8''([^;\r\n]+)/i.exec(headerValue);
+        if (utf8Match && utf8Match[1]) {
+            try {
+                const decoded = decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+                const base = decoded.split(/[/\\]/).pop()?.trim();
+                if (base && base !== '.' && base !== '..') return base;
+            } catch {
+                // fall through to standard filename parameter
+            }
+        }
+        const match = /filename=(?:"([^"]+)"|([^;\r\n]+))/i.exec(headerValue);
+        const raw = (match?.[1] || match?.[2] || '').trim();
+        if (!raw) return null;
+        const base = raw.split(/[/\\]/).pop()?.trim();
+        return base && base !== '.' && base !== '..' ? base : null;
+    }
+
+    public async exportSwarmLogs(
+        swarmId: string,
+        options: SwarmLogExportOptions = {}
+    ): Promise<SwarmLogExportResult> {
+        const mode: SwarmLogExportMode = options.mode === 'split' ? 'split' : 'single';
+        const format: SwarmLogExportFormat = options.format === 'markdown' ? 'markdown' : 'json';
+        const member = options.member?.trim();
+        const filter: SwarmLogFilterMode = options.filter === 'important' ? 'important' : 'raw';
+
+        const params = new URLSearchParams({ mode, format });
+        if (member) {
+            params.set('member', member);
+        }
+        if (filter === 'important') {
+            params.set('filter', 'important');
+        }
+
+        const url = `${this.backendUrl}/api/swarm/${encodeURIComponent(swarmId)}/logs/export?${params.toString()}`;
+        const res = await fetch(url);
+        if (!res.ok) {
+            let detail = res.statusText || `HTTP ${res.status}`;
+            try {
+                const text = await res.text();
+                if (text) {
+                    try {
+                        const parsed: any = JSON.parse(text);
+                        detail = parsed?.detail || detail;
+                    } catch {
+                        detail = text;
+                    }
+                }
+            } catch {
+                // ignore body read errors
+            }
+            throw new Error(`Failed to export swarm logs (${res.status}): ${detail}`);
+        }
+
+        const buffer = await res.arrayBuffer();
+        const data = new Uint8Array(buffer);
+        const ext = mode === 'split' ? 'zip' : format === 'markdown' ? 'md' : 'json';
+        const safeId = swarmId.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'swarm';
+        const logTag = filter === 'important' ? 'important_logs' : 'logs';
+        const fallbackFilename = `swarm_${safeId}_${logTag}.${ext}`;
+        const filename = this._parseContentDispositionFilename(res.headers.get('content-disposition')) || fallbackFilename;
+        const defaultType = mode === 'split'
+            ? 'application/zip'
+            : format === 'markdown'
+                ? 'text/markdown; charset=utf-8'
+                : 'application/json';
+        const contentType = res.headers.get('content-type') || defaultType;
+
+        return { data, filename, contentType };
+    }
+
     public async stopSwarm(swarmId: string): Promise<boolean> {
         try {
             const res = await fetch(`${this.backendUrl}/api/swarm/${encodeURIComponent(swarmId)}/stop`, {
@@ -734,6 +926,10 @@ export class BackendService {
         try {
             const r1 = await fetch(`${this.backendUrl}/api/memory/conversations`, { method: 'DELETE' });
             const r2 = await fetch(`${this.backendUrl}/api/memory/project`, { method: 'DELETE' });
+            await Promise.allSettled([
+                fetch(`${this.backendUrl}/api/memory/tasks`, { method: 'DELETE' }),
+                fetch(`${this.backendUrl}/api/memory/episodic`, { method: 'DELETE' }),
+            ]);
             return r1.ok && r2.ok;
         } catch {
             return false;

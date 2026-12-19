@@ -43,16 +43,29 @@ def get_memory_stats() -> dict[str, Any]:
                 ]
 
             # Current process working set
+            kernel32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+            ]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            kernel32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalMemoryStatusEx.restype = ctypes.c_int
+
             pmc = PROCESS_MEMORY_COUNTERS()
             pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+            handle = kernel32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
                 rss_mb = round(pmc.WorkingSetSize / (1024 * 1024), 2)
 
             # Host RAM status
             mem_status = MEMORYSTATUSEX()
             mem_status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_status)):
+            if kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_status)):
                 total_ram_gb = round(mem_status.ullTotalPhys / (1024**3), 2)
                 available_ram_gb = round(mem_status.ullAvailPhys / (1024**3), 2)
         except Exception:

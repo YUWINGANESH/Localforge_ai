@@ -105,6 +105,7 @@ async def assistant_stream(
             board=board,
             approval_manager=approval_manager,
             session_manager=session_manager,
+            memory_service=memory_service,
             auto_approve=payload.auto_approve,
             approval_mode=effective_mode,
         )
@@ -180,6 +181,7 @@ async def assistant_stream(
         registry=registry,
         settings=settings,
         session_manager=session_manager,
+        memory_service=memory_service,
         max_steps=payload.max_iterations,
         llm_router=llm_router,
     )

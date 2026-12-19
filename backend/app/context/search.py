@@ -5,7 +5,12 @@ import os
 import re
 from pathlib import Path
 
-from app.context.scanner import DEFAULT_IGNORE_DIRS, DEFAULT_IGNORE_EXTENSIONS
+from app.context.scanner import (
+    DEFAULT_IGNORE_DIRS,
+    DEFAULT_IGNORE_EXTENSIONS,
+    is_ignored_rel_path,
+    is_link_or_junction,
+)
 from app.schemas.context import FileSearchResult, SearchMatch, SearchResponse
 
 logger = logging.getLogger(__name__)
@@ -53,15 +58,32 @@ class CodeSearchEngine:
         norm_pattern = pattern.lower()
 
         for root, dirs, files in os.walk(self.workspace_root):
-            dirs[:] = [d for d in dirs if d not in self.ignore_dirs and not d.startswith(".git")]
+            root_path = Path(root)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if d not in self.ignore_dirs
+                and not d.startswith(".git")
+                and not is_link_or_junction(root_path / d)
+            )
 
-            for file in files:
+            if root_path != self.workspace_root:
+                rel_root = root_path.relative_to(self.workspace_root).as_posix()
+                if is_ignored_rel_path(rel_root, self.ignore_dirs):
+                    dirs[:] = []
+                    continue
+
+            for file in sorted(files):
                 ext = os.path.splitext(file)[1].lower()
                 if ext in self.ignore_extensions:
                     continue
 
-                full_path = Path(root) / file
+                full_path = root_path / file
+                if is_link_or_junction(full_path):
+                    continue
                 rel_path = full_path.relative_to(self.workspace_root).as_posix()
+                if is_ignored_rel_path(rel_path, self.ignore_dirs):
+                    continue
 
                 # Match against glob or substring
                 if fnmatch.fnmatch(file.lower(), norm_pattern) or norm_pattern in rel_path.lower():
@@ -113,16 +135,34 @@ class CodeSearchEngine:
         filter_exts = {ext.lower() if ext.startswith(".") else f".{ext.lower()}" for ext in file_extensions} if file_extensions else None
 
         for root, dirs, files in os.walk(self.workspace_root):
-            dirs[:] = [d for d in dirs if d not in self.ignore_dirs and not d.startswith(".git")]
+            root_path = Path(root)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if d not in self.ignore_dirs
+                and not d.startswith(".git")
+                and not is_link_or_junction(root_path / d)
+            )
 
-            for file in files:
+            if root_path != self.workspace_root:
+                rel_root = root_path.relative_to(self.workspace_root).as_posix()
+                if is_ignored_rel_path(rel_root, self.ignore_dirs):
+                    dirs[:] = []
+                    continue
+
+            for file in sorted(files):
                 ext = os.path.splitext(file)[1].lower()
                 if ext in self.ignore_extensions:
                     continue
                 if filter_exts and ext not in filter_exts:
                     continue
 
-                full_path = Path(root) / file
+                full_path = root_path / file
+                if is_link_or_junction(full_path):
+                    continue
+                rel_path = full_path.relative_to(self.workspace_root).as_posix()
+                if is_ignored_rel_path(rel_path, self.ignore_dirs):
+                    continue
                 # Skip oversized files
                 try:
                     if full_path.stat().st_size > MAX_FILE_SIZE_BYTES:
@@ -132,7 +172,6 @@ class CodeSearchEngine:
 
                 file_matches = self._find_matches_in_file(full_path, pattern, max_results - total_matches)
                 if file_matches:
-                    rel_path = full_path.relative_to(self.workspace_root).as_posix()
                     results.append(
                         FileSearchResult(
                             file_path=str(full_path),
@@ -161,10 +200,35 @@ class CodeSearchEngine:
         file_extensions: list[str] | None,
         max_results: int,
     ) -> SearchResponse:
-        """Search for class and function definitions matching symbol name."""
-        escaped = re.escape(symbol_name)
-        # Match python/js/ts function or class definitions
-        symbol_regex = rf"(?:def|class|function|const|let|var)\s+{escaped}\b"
+        """Search for class, function, type, interface, enum, and method definitions."""
+        clean_name = symbol_name.strip()
+        clean_name = re.sub(
+            r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:def|class|function|const|let|var|type|interface|enum)\s+",
+            "",
+            clean_name,
+            flags=re.IGNORECASE,
+        )
+        clean_name = re.sub(
+            r"^export\s+(?:default\s+)?(?=\S)",
+            "",
+            clean_name,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not clean_name:
+            clean_name = symbol_name.strip()
+
+        escaped = re.escape(clean_name)
+        decl_pattern = (
+            rf"(?:^|[\s;])(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
+            rf"(?:def|class|function\*?|const|let|var|type|interface|enum)\s+{escaped}\b"
+        )
+        method_pattern = (
+            rf"^\s*(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*"
+            rf"{escaped}\s*(?:<[^>]*>)?\s*\("
+        )
+        prop_fn_pattern = rf"^\s*{escaped}\s*:\s*(?:async\s*)?(?:function\b\s*)?\("
+        assign_pattern = rf"^\s*{escaped}\s*(?::[^=\n]+?)?=(?!=)"
+        symbol_regex = f"(?:{decl_pattern}|{method_pattern}|{prop_fn_pattern}|{assign_pattern})"
         return self._search_text(
             query=symbol_regex,
             file_extensions=file_extensions,

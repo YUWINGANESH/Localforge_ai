@@ -33,11 +33,44 @@ class CompactContextBuilder:
         Build compact context for the user query respecting token budget.
         (Approx 1 token ~= 4 characters).
         """
-        max_chars = max_tokens * 4
+        max_chars = max(0, max_tokens * 4)
+        min_viable_slice = 400
+        truncation_marker = "\n... [truncated]\n"
         summary = self.get_summary()
 
         sections: list[str] = []
         referenced_files: set[str] = set()
+        current_chars = 0
+
+        def _append_section(text: str, *, allow_truncate: bool = True) -> bool:
+            nonlocal current_chars
+            if not text or max_chars <= 0:
+                return False
+            join_cost = 1 if sections else 0
+            available = max_chars - current_chars - join_cost
+            if available <= 0:
+                return False
+            if len(text) <= available:
+                sections.append(text)
+                current_chars += join_cost + len(text)
+                return True
+            if not allow_truncate or available < min_viable_slice:
+                return False
+            keep = available - len(truncation_marker)
+            if keep <= 0:
+                return False
+            clipped = text[:keep]
+            last_nl = clipped.rfind("\n")
+            if last_nl >= keep // 2:
+                clipped = clipped[:last_nl]
+            clipped = clipped.rstrip() + truncation_marker
+            if len(clipped) > available:
+                clipped = text[:keep].rstrip() + truncation_marker
+            if len(clipped) > available:
+                clipped = text[:available]
+            sections.append(clipped)
+            current_chars += join_cost + len(clipped)
+            return True
 
         # 1. Project High-Level Overview
         lang_str = ", ".join(f"{k} ({v})" for k, v in list(summary.languages.items())[:5]) or "Unknown"
@@ -51,36 +84,57 @@ class CompactContextBuilder:
             f"Entry Points: {entry_str}\n"
             f"Total Files: {summary.total_files_scanned}\n"
         )
-        sections.append(overview)
+        if len(overview) <= max_chars:
+            _append_section(overview, allow_truncate=False)
+        elif max_chars > 0:
+            sections.append(overview[:max_chars])
+            current_chars = len(sections[0])
 
-        # 2. Extract potential file references explicitly mentioned in user query
+        # 2. Extract and prioritize explicitly mentioned file references in user query
         # Matches patterns like foo.py, app/main.ts, etc.
-        file_candidates = set(re.findall(r"[\w\./\\-]+\.[a-zA-Z0-9]+", user_query))
-        
-        current_chars = sum(len(s) for s in sections)
+        raw_candidates = re.findall(r"[\w\./\\-]+\.[a-zA-Z0-9]+", user_query)
+        resolved_candidates: list[str] = []
+        seen_resolved: set[Path] = set()
+        for candidate in raw_candidates:
+            clean_cand = candidate.strip(".,;:()[]\"'")
+            if not clean_cand:
+                continue
+            try:
+                resolved = self.file_reader.resolve_safe_path(clean_cand)
+                if resolved.exists() and resolved.is_file() and resolved not in seen_resolved:
+                    seen_resolved.add(resolved)
+                    resolved_candidates.append(clean_cand)
+            except Exception:
+                continue
 
-        # 2. Compact file listing so questions about the project can be answered
+        for idx, clean_cand in enumerate(resolved_candidates):
+            remaining_count = len(resolved_candidates) - idx
+            join_cost = 1 if sections else 0
+            available = max_chars - current_chars - join_cost
+            if available < min_viable_slice:
+                break
+            try:
+                res = self.file_reader.read_file(clean_cand, start_line=1, end_line=100)
+                snippet = f"=== FILE: {res.relative_path} (Lines {res.start_line}-{res.end_line}) ===\n{res.content}\n"
+                if remaining_count > 1 and len(snippet) > available // remaining_count:
+                    per_file_budget = max(min_viable_slice, available // remaining_count)
+                    keep = per_file_budget - len(truncation_marker)
+                    if keep > 0 and len(snippet) > per_file_budget:
+                        clipped = snippet[:keep]
+                        last_nl = clipped.rfind("\n")
+                        if last_nl >= keep // 2:
+                            clipped = clipped[:last_nl]
+                        snippet = clipped.rstrip() + truncation_marker
+                if _append_section(snippet, allow_truncate=True):
+                    referenced_files.add(res.relative_path)
+            except Exception:
+                continue
+
+        # 3. Compact file listing so questions about the project can be answered
         #    directly instead of falling back to "I can't see your files".
         if summary.structure_tree:
             tree_snippet = f"=== PROJECT FILES ===\n{summary.structure_tree}\n"
-            if current_chars + len(tree_snippet) < max_chars - 400:
-                sections.append(tree_snippet)
-                current_chars += len(tree_snippet)
-
-        # 3. Read explicitly mentioned files first
-        for candidate in file_candidates:
-            clean_cand = candidate.strip(".,;:()[]\"'")
-            try:
-                resolved = self.file_reader.resolve_safe_path(clean_cand)
-                if resolved.exists() and resolved.is_file():
-                    res = self.file_reader.read_file(clean_cand, start_line=1, end_line=100)
-                    snippet = f"=== FILE: {res.relative_path} (Lines {res.start_line}-{res.end_line}) ===\n{res.content}\n"
-                    if current_chars + len(snippet) < max_chars:
-                        sections.append(snippet)
-                        current_chars += len(snippet)
-                        referenced_files.add(res.relative_path)
-            except Exception:
-                continue
+            _append_section(tree_snippet, allow_truncate=True)
 
         # 4. If space permits, search for keywords from user query
         if current_chars < max_chars - 500:
@@ -96,12 +150,12 @@ class CompactContextBuilder:
 
                     match_lines = [f"  L{m.line_number}: {m.line_content}" for m in file_res.matches[:4]]
                     snippet = f"=== RELEVANT MATCHES IN {file_res.relative_path} ===\n" + "\n".join(match_lines) + "\n"
-                    if current_chars + len(snippet) < max_chars:
-                        sections.append(snippet)
-                        current_chars += len(snippet)
+                    if _append_section(snippet, allow_truncate=False):
                         referenced_files.add(file_res.relative_path)
 
         final_context = "\n".join(sections)
+        if len(final_context) > max_chars:
+            final_context = final_context[:max_chars]
         estimated_tokens = len(final_context) // 4
 
         return CompactContextResponse(

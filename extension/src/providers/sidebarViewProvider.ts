@@ -1,9 +1,16 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import {
     ApprovalRequest,
     BackendService,
+    ContextWarningPayload,
     ModelInfo,
     ProviderStatusInfo,
+    SwarmLogExportFormat,
+    SwarmLogExportMode,
+    SwarmLogFilterMode,
+    computeContextWarning,
+    getModelContextWindow,
 } from '../services/backendService';
 import { DiffContentProvider } from './diffContentProvider';
 
@@ -22,6 +29,9 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
     private _activeSwarmId: string | null = null;
     private _currentAbortController: AbortController | null = null;
     private _pendingApprovals: ApprovalRequest[] = [];
+    private _activeProvider: string = 'deepseek';
+    private _activeModel: string = 'deepseek-chat';
+    private _configuredContextWindow: number = 4096;
 
     constructor(
         private readonly _extensionUri: vscode.Uri,
@@ -71,6 +81,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                     break;
                 }
                 case 'selectModel': {
+                    if (data.provider) this._activeProvider = data.provider;
+                    if (data.model) this._activeModel = data.model;
                     const result = await this._backendService.setActiveModel(data.model, data.provider);
                     if (result.success) {
                         vscode.window.showInformationMessage(result.message);
@@ -81,6 +93,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                     break;
                 }
                 case 'selectProvider': {
+                    if (data.provider) this._activeProvider = data.provider;
                     await this._backendService.updateRuntimeSettings({ active_provider: data.provider });
                     await this.updateStatus();
                     break;
@@ -153,6 +166,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                             });
                         }
                     }
+                    break;
+                }
+                case 'exportSwarmLogs': {
+                    await this._handleExportSwarmLogs(data);
                     break;
                 }
                 case 'newChat': {
@@ -254,6 +271,48 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         });
     }
 
+    private _getActiveContextWindow(provider?: string, model?: string): number {
+        const prov = (provider || this._activeProvider || '').trim().toLowerCase();
+        const mod = (model || this._activeModel || '').trim();
+        const fallback = prov === 'ollama' ? this._configuredContextWindow : 65536;
+        return getModelContextWindow(prov, mod, fallback);
+    }
+
+    private _emitUsageAndFallbackWarning(
+        usage: Record<string, any>,
+        provider: string,
+        model: string,
+        sawContextWarning: boolean,
+        sawMultiStep: boolean
+    ): boolean {
+        const ctxWindow = Number(usage.context_window || this._getActiveContextWindow(provider, model));
+        const isSingleTurn = !sawMultiStep;
+        this._view?.webview.postMessage({
+            type: 'usageUpdate',
+            usage,
+            contextWindow: ctxWindow,
+            model,
+            isSingleTurn,
+        });
+        if (!sawContextWarning && (isSingleTurn || usage.context_window)) {
+            const inputTokens = Number(usage.input_tokens || 0);
+            const fallbackWarning: ContextWarningPayload | null = computeContextWarning(
+                inputTokens,
+                ctxWindow,
+                model,
+                isSingleTurn ? 'chat' : 'agent'
+            );
+            if (fallbackWarning) {
+                this._view?.webview.postMessage({
+                    type: 'contextWarning',
+                    warning: fallbackWarning,
+                });
+                return true;
+            }
+        }
+        return sawContextWarning;
+    }
+
     private async _handleSendMessage(text: string, model?: string) {
         if (!text || !text.trim() || !this._view) {
             return;
@@ -284,6 +343,10 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
         let finalText = '';
         let settled = false;
+        let turnProvider = this._activeProvider;
+        let turnModel = model || this._activeModel;
+        let sawContextWarning = false;
+        let sawMultiStep = false;
 
         const finish = (fullText: string) => {
             if (settled) {
@@ -308,9 +371,19 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
                         if (eventType === 'swarm_init' && data.swarm_id) {
                             this._activeSwarmId = data.swarm_id;
+                            sawMultiStep = true;
+                        }
+
+                        if (eventType === 'tool_call' || eventType === 'plan') {
+                            sawMultiStep = true;
                         }
 
                         if (eventType === 'route') {
+                            if (data.mode === 'agent' || data.mode === 'swarm') {
+                                sawMultiStep = true;
+                            }
+                            if (data.provider) turnProvider = data.provider;
+                            if (data.model) turnModel = data.model;
                             this._view?.webview.postMessage({
                                 type: 'assistantRoute',
                                 mode: data.mode,
@@ -326,11 +399,40 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                         }
 
                         if (eventType === 'start') {
+                            if (data.provider) {
+                                turnProvider = data.provider;
+                                this._activeProvider = data.provider;
+                            }
+                            if (data.model) {
+                                turnModel = data.model;
+                                this._activeModel = data.model;
+                            }
                             this._view?.webview.postMessage({
                                 type: 'streamModelInfo',
                                 model: data.model,
-                                provider: data.provider
+                                provider: data.provider,
+                                contextWindow: this._getActiveContextWindow(turnProvider, turnModel)
                             });
+                            return;
+                        }
+
+                        if (eventType === 'context_warning') {
+                            sawContextWarning = true;
+                            this._view?.webview.postMessage({
+                                type: 'contextWarning',
+                                warning: data
+                            });
+                            return;
+                        }
+
+                        if (eventType === 'usage') {
+                            sawContextWarning = this._emitUsageAndFallbackWarning(
+                                data,
+                                turnProvider,
+                                turnModel,
+                                sawContextWarning,
+                                sawMultiStep
+                            );
                             return;
                         }
 
@@ -339,7 +441,13 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                                 finalText = data.full_text;
                             }
                             if (data.usage) {
-                                this._view?.webview.postMessage({ type: 'usageUpdate', usage: data.usage });
+                                sawContextWarning = this._emitUsageAndFallbackWarning(
+                                    data.usage,
+                                    turnProvider,
+                                    turnModel,
+                                    sawContextWarning,
+                                    sawMultiStep
+                                );
                             }
                             if (data.swarm_id && data.status) {
                                 this._view?.webview.postMessage({
@@ -438,6 +546,9 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 openrouter: Boolean(runtime?.openrouter_api_key_set),
             }
         };
+        this._activeProvider = settings.activeProvider;
+        this._activeModel = settings.defaultModel;
+        this._configuredContextWindow = settings.contextWindow;
         this._view?.webview.postMessage({ type: 'settingsLoaded', settings });
     }
 
@@ -546,6 +657,12 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         let summary = null;
 
         if (health.ok) {
+            if (health.data?.active_provider) {
+                this._activeProvider = health.data.active_provider;
+            }
+            if (health.data?.active_model || health.data?.ollama?.active_model) {
+                this._activeModel = health.data.active_model || health.data.ollama.active_model;
+            }
             const folders = vscode.workspace.workspaceFolders;
             if (folders && folders.length > 0) {
                 await this._backendService.setWorkspacePath(folders[0].uri.fsPath);
@@ -588,6 +705,92 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
             providers: providers,
             summary: summary
         });
+    }
+
+    private async _handleExportSwarmLogs(data: {
+        swarmId?: string;
+        mode?: string;
+        format?: string;
+        member?: string;
+        filter?: string;
+        importantOnly?: boolean;
+    }): Promise<void> {
+        const swarmId = (data.swarmId || this._activeSwarmId || '').trim();
+        if (!swarmId) {
+            this._view?.webview.postMessage({
+                type: 'swarmLogsExported',
+                ok: false,
+                error: 'No active swarm selected to export.',
+            });
+            return;
+        }
+
+        const mode: SwarmLogExportMode = data.mode === 'split' ? 'split' : 'single';
+        const format: SwarmLogExportFormat = data.format === 'markdown' ? 'markdown' : 'json';
+        const member = typeof data.member === 'string' && data.member.trim() ? data.member.trim() : undefined;
+        const filter: SwarmLogFilterMode = (data.filter === 'important' || data.importantOnly === true) ? 'important' : 'raw';
+
+        try {
+            const result = await this._backendService.exportSwarmLogs(swarmId, { mode, format, member, filter });
+            const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri?.fsPath;
+            const defaultUri = vscode.Uri.file(
+                workspaceRoot ? path.join(workspaceRoot, result.filename) : result.filename
+            );
+            const filters: Record<string, string[]> =
+                mode === 'split'
+                    ? { 'ZIP Archive': ['zip'] }
+                    : format === 'markdown'
+                        ? { Markdown: ['md'] }
+                        : { JSON: ['json'] };
+
+            const saveUri = await vscode.window.showSaveDialog({
+                defaultUri,
+                filters,
+                saveLabel: 'Export Swarm Logs',
+            });
+
+            if (!saveUri) {
+                this._view?.webview.postMessage({
+                    type: 'swarmLogsExported',
+                    ok: false,
+                    cancelled: true,
+                    swarmId,
+                    mode,
+                    format,
+                    filter,
+                    member: member || null,
+                });
+                return;
+            }
+
+            await vscode.workspace.fs.writeFile(saveUri, result.data);
+            const targetPath = saveUri.fsPath || result.filename;
+            vscode.window.showInformationMessage(`LocalForge-AI: Exported swarm logs to ${targetPath}`);
+            this._view?.webview.postMessage({
+                type: 'swarmLogsExported',
+                ok: true,
+                swarmId,
+                mode,
+                format,
+                filter,
+                member: member || null,
+                filename: result.filename,
+                path: targetPath,
+            });
+        } catch (err: any) {
+            const errMsg = err?.message || String(err);
+            vscode.window.showErrorMessage(`LocalForge-AI: Failed to export swarm logs: ${errMsg}`);
+            this._view?.webview.postMessage({
+                type: 'swarmLogsExported',
+                ok: false,
+                swarmId,
+                mode,
+                format,
+                filter,
+                member: member || null,
+                error: errMsg,
+            });
+        }
     }
 
     private _getHtmlForWebview(_webview: vscode.Webview): string {
@@ -856,7 +1059,21 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
         .log-drawer { background: var(--lf-code-bg); border: 1px solid rgba(56,189,248,0.45); border-radius: var(--lf-radius-md); padding: 8px 10px; font-family: var(--vscode-editor-font-family, monospace); font-size: 11px; flex-shrink: 0; min-height: 180px; max-height: 300px; overflow-y: auto; display: none; flex-direction: column; gap: 5px; box-shadow: 0 6px 18px rgba(0,0,0,0.32); }
         .log-drawer.active { display: flex; }
-        .log-drawer-head { position: sticky; top: 0; background: var(--lf-code-bg); display: flex; align-items: center; justify-content: space-between; font-weight: 700; padding: 2px 0 6px 0; border-bottom: 1px solid var(--lf-border); z-index: 2; }
+        .log-drawer-head { position: sticky; top: 0; background: var(--lf-code-bg); display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-weight: 700; padding: 2px 0 6px 0; border-bottom: 1px solid var(--lf-border); z-index: 2; }
+        .log-drawer-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+        .swarm-toolbar { display: flex; flex-direction: column; gap: 5px; }
+        .swarm-toolbar-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+        .swarm-export-bar { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+        .export-btn { background: var(--lf-surface-2); border: 1px solid var(--lf-border); color: var(--lf-fg); border-radius: var(--lf-radius-sm); padding: 2px 7px; font-size: 10px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+        .export-btn:hover:not(:disabled) { border-color: var(--lf-link); color: var(--lf-link); background: rgba(56,189,248,0.08); }
+        .export-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+        .export-filter-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--lf-muted); cursor: pointer; user-select: none; padding: 2px 6px; border-radius: var(--lf-radius-sm); border: 1px solid var(--lf-border); background: var(--lf-surface); }
+        .export-filter-toggle:hover { color: var(--lf-fg); border-color: var(--lf-link); }
+        .export-filter-toggle input { margin: 0; cursor: pointer; accent-color: var(--lf-link); }
+        .swarm-export-status { font-size: 10px; color: var(--lf-muted); min-height: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .swarm-export-status.ok { color: var(--lf-success); }
+        .swarm-export-status.err { color: var(--lf-error); }
+        .board-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
         .log-entry { padding: 3px 5px; border-radius: 4px; background: rgba(255,255,255,0.02); border-left: 2px solid var(--lf-border); line-height: 1.35; }
         .log-entry.ok { border-left-color: var(--lf-success); }
         .log-entry.fail { border-left-color: var(--lf-error); }
@@ -894,6 +1111,44 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         .btn-approve { flex: 1; background: #238636; color: #ffffff; border: 1px solid rgba(255,255,255,0.1); }
         .btn-reject { flex: 1; background: rgba(248,81,73,0.14); color: var(--lf-error); border: 1px solid rgba(248,81,73,0.4); }
         .btn-diff { background: transparent; border: 1px solid var(--lf-border); color: var(--lf-fg); }
+
+        /* ── CONTEXT INDICATOR & WARNING BANNER ── */
+        .context-pill { font-size: 10px; display: none; align-items: center; gap: 4px; }
+        .context-pill.warning { background: rgba(227,179,65,0.16); color: var(--lf-warning); border-color: rgba(227,179,65,0.45); font-weight: 600; }
+        .context-pill.critical { background: rgba(248,81,73,0.16); color: var(--lf-error); border-color: rgba(248,81,73,0.48); font-weight: 700; }
+        .context-warning-banner {
+            display: none; flex-direction: column; gap: 6px; padding: 8px 12px;
+            border-top: 1px solid var(--lf-border); flex-shrink: 0; font-size: 11.5px;
+        }
+        .context-warning-banner.active { display: flex; }
+        .context-warning-banner.warning {
+            background: rgba(227, 179, 65, 0.12);
+            border-top-color: rgba(227, 179, 65, 0.45);
+            border-left: 3px solid var(--lf-warning);
+        }
+        .context-warning-banner.warning .context-warning-title { color: var(--lf-warning); }
+        .context-warning-banner.critical {
+            background: rgba(248, 81, 73, 0.14);
+            border-top-color: rgba(248, 81, 73, 0.5);
+            border-left: 3px solid var(--lf-error);
+        }
+        .context-warning-banner.critical .context-warning-title { color: var(--lf-error); }
+        .context-warning-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .context-warning-title { font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.3px; }
+        .context-warning-stats { font-family: var(--vscode-editor-font-family, monospace); font-size: 10.5px; color: var(--lf-muted); margin-left: auto; }
+        .context-warning-dismiss {
+            background: transparent; border: none; color: var(--lf-muted); cursor: pointer;
+            font-size: 15px; line-height: 1; padding: 0 4px; border-radius: 3px;
+        }
+        .context-warning-dismiss:hover { background: var(--lf-hover); color: var(--lf-fg); }
+        .context-warning-msg { font-size: 11.5px; line-height: 1.4; color: var(--lf-fg); }
+        .context-warning-actions { display: flex; align-items: center; gap: 8px; }
+        .context-warning-new-btn {
+            background: var(--lf-accent); color: var(--lf-accent-fg); border: none;
+            border-radius: var(--lf-radius-sm); padding: 4px 10px; font-size: 11px; font-weight: 600; cursor: pointer;
+        }
+        .context-warning-new-btn:hover { background: var(--lf-accent-hover); }
+        .context-warning-banner.critical .context-warning-new-btn { background: var(--lf-danger); color: #ffffff; }
 
         /* ── FOOTER & SLASH MENU ── */
         .footer { position: relative; padding: 8px 12px 10px 12px; border-top: 1px solid var(--lf-border); background: var(--lf-bg); display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
@@ -1026,6 +1281,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 <svg class="lf-svg" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 3.5a1 1 0 0 1 1-1h3.8l1.2 1.5h6a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V3.5z" /></svg>
                 <span id="workspaceBadge" class="workspace-text">Scanning workspace...</span>
             </div>
+            <span id="contextIndicator" class="usage-pill context-pill" title="Estimated context window usage">Ctx 0%</span>
             <span id="usageBadge" class="usage-pill" title="Session & Swarm Usage">0 tok · $0.000</span>
         </div>
 
@@ -1082,9 +1338,18 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 <div class="progress-track"><div id="swarmProgressBar" class="progress-fill"></div></div>
                 <div id="swarmGoalEl" class="swarm-goal">Run <code>/swarm &lt;goal&gt;</code> in the composer to spin up parallel workers, a verifier, and the shared message board.</div>
                 <div id="swarmStepsBox"></div>
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                    <button id="refreshSwarmBtn" class="link-btn" type="button">↻ Sync Swarm</button>
-                    <button id="stopSwarmBtn" class="btn-reject" style="flex:0;display:none;" type="button">Stop Swarm</button>
+                <div class="swarm-toolbar">
+                    <div class="swarm-toolbar-row">
+                        <button id="refreshSwarmBtn" class="link-btn" type="button">↻ Sync Swarm</button>
+                        <button id="stopSwarmBtn" class="btn-reject" style="flex:0;display:none;" type="button">Stop Swarm</button>
+                    </div>
+                    <div class="swarm-export-bar" id="swarmExportBar">
+                        <button id="exportSwarmJsonBtn" class="export-btn swarm-export-btn" type="button" data-mode="single" data-format="json" title="Export swarm logs as single JSON file" disabled>&#11015; Logs (.json)</button>
+                        <button id="exportSwarmMdBtn" class="export-btn swarm-export-btn" type="button" data-mode="single" data-format="markdown" title="Export swarm logs as single Markdown report" disabled>&#11015; Logs (.md)</button>
+                        <button id="exportSwarmZipBtn" class="export-btn swarm-export-btn" type="button" data-mode="split" data-format="json" title="Export separate per-member &amp; board files as ZIP archive" disabled>&#11015; Split (.zip)</button>
+                        <label class="export-filter-toggle" title="Filter out thinking blocks and routine successful read/search calls"><input id="exportImportantToggle" type="checkbox" /><span>Important Only</span></label>
+                    </div>
+                    <div id="swarmExportStatus" class="swarm-export-status" aria-live="polite"></div>
                 </div>
             </div>
             <div id="swarmLogDrawer" class="log-drawer"></div>
@@ -1093,11 +1358,19 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
         <!-- ── MESSAGE BOARD PANEL ── -->
         <div id="boardView" class="panel-scroll" style="display:none;">
-            <div class="board-filters" id="boardFilters">
-                <button type="button" class="board-filter-btn active" data-filter="all">All</button>
-                <button type="button" class="board-filter-btn" data-filter="done">[done]</button>
-                <button type="button" class="board-filter-btn" data-filter="workers">Workers</button>
-                <button type="button" class="board-filter-btn" data-filter="coordinator">Coordinator</button>
+            <div class="board-toolbar">
+                <div class="board-filters" id="boardFilters">
+                    <button type="button" class="board-filter-btn active" data-filter="all">All</button>
+                    <button type="button" class="board-filter-btn" data-filter="done">[done]</button>
+                    <button type="button" class="board-filter-btn" data-filter="workers">Workers</button>
+                    <button type="button" class="board-filter-btn" data-filter="coordinator">Coordinator</button>
+                </div>
+                <div class="swarm-export-bar" id="boardExportBar">
+                    <button id="exportBoardJsonBtn" class="export-btn swarm-export-btn" type="button" data-mode="single" data-format="json" title="Export swarm &amp; board logs as JSON" disabled>&#11015; .json</button>
+                    <button id="exportBoardMdBtn" class="export-btn swarm-export-btn" type="button" data-mode="single" data-format="markdown" title="Export swarm &amp; board logs as Markdown" disabled>&#11015; .md</button>
+                    <button id="exportBoardZipBtn" class="export-btn swarm-export-btn" type="button" data-mode="split" data-format="json" title="Export separate per-member &amp; board files as ZIP archive" disabled>&#11015; Split (.zip)</button>
+                    <label class="export-filter-toggle" title="Filter out thinking blocks and routine successful read/search calls"><input id="exportBoardImportantToggle" type="checkbox" /><span>Important Only</span></label>
+                </div>
             </div>
             <div id="boardFeed" style="display:flex;flex-direction:column;gap:8px;flex:1;overflow-y:auto;">
                 <div class="swarm-goal">Board messages (#seq, @mentions, [done]) appear here live during a <code>/swarm</code> run.</div>
@@ -1109,6 +1382,18 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         </div>
 
         <div id="approvalPanel" class="approval-panel"></div>
+
+        <div id="contextWarningBanner" class="context-warning-banner" role="alert" aria-live="polite">
+            <div class="context-warning-head">
+                <span class="context-warning-title" id="contextWarningTitle">Context Window Warning</span>
+                <span class="context-warning-stats" id="contextWarningStats"></span>
+                <button type="button" id="dismissContextWarningBtn" class="context-warning-dismiss" title="Dismiss warning" aria-label="Dismiss context warning">&times;</button>
+            </div>
+            <div class="context-warning-msg" id="contextWarningMsg"></div>
+            <div class="context-warning-actions">
+                <button type="button" id="startNewConvBannerBtn" class="context-warning-new-btn">Start New Conversation</button>
+            </div>
+        </div>
 
         <div class="footer" id="mainFooter">
             <div id="slashMenu" class="slash-menu"></div>
@@ -1387,6 +1672,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         const activityPhase = document.getElementById('activityPhase');
         const activityMsg = document.getElementById('activityMsg');
         const workspaceBadge = document.getElementById('workspaceBadge');
+        const contextIndicator = document.getElementById('contextIndicator');
         const usageBadge = document.getElementById('usageBadge');
 
         const tabChat = document.getElementById('tabChat');
@@ -1405,6 +1691,12 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
         const welcomeCard = document.getElementById('welcomeCard');
         const approvalPanel = document.getElementById('approvalPanel');
+        const contextWarningBanner = document.getElementById('contextWarningBanner');
+        const contextWarningTitle = document.getElementById('contextWarningTitle');
+        const contextWarningStats = document.getElementById('contextWarningStats');
+        const contextWarningMsg = document.getElementById('contextWarningMsg');
+        const dismissContextWarningBtn = document.getElementById('dismissContextWarningBtn');
+        const startNewConvBannerBtn = document.getElementById('startNewConvBannerBtn');
         const promptInput = document.getElementById('promptInput');
         const slashMenu = document.getElementById('slashMenu');
         const actionBtn = document.getElementById('actionBtn');
@@ -1422,6 +1714,15 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         const swarmLogDrawer = document.getElementById('swarmLogDrawer');
         const stopSwarmBtn = document.getElementById('stopSwarmBtn');
         const refreshSwarmBtn = document.getElementById('refreshSwarmBtn');
+        const exportSwarmJsonBtn = document.getElementById('exportSwarmJsonBtn');
+        const exportSwarmMdBtn = document.getElementById('exportSwarmMdBtn');
+        const exportSwarmZipBtn = document.getElementById('exportSwarmZipBtn');
+        const exportBoardJsonBtn = document.getElementById('exportBoardJsonBtn');
+        const exportBoardMdBtn = document.getElementById('exportBoardMdBtn');
+        const exportBoardZipBtn = document.getElementById('exportBoardZipBtn');
+        const exportImportantToggle = document.getElementById('exportImportantToggle');
+        const exportBoardImportantToggle = document.getElementById('exportBoardImportantToggle');
+        const swarmExportStatus = document.getElementById('swarmExportStatus');
         const boardFeed = document.getElementById('boardFeed');
         const boardInput = document.getElementById('boardInput');
         const boardSendBtn = document.getElementById('boardSendBtn');
@@ -1504,6 +1805,133 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
         let boardMessagesList = [];
         let boardFilter = 'all';
         let activeLogMember = null;
+        let activeContextProvider = 'deepseek';
+        let activeContextModel = 'deepseek-chat';
+        let configuredContextWindow = 4096;
+        let dismissedContextLevel = null;
+        let lastContextWarningLevel = null;
+        let hasExplicitContextWarning = false;
+
+        const CLIENT_MODEL_CONTEXT_WINDOWS = {
+            'deepseek-chat': 1000000,
+            'deepseek-reasoner': 1000000,
+            'gemini-2.5-flash': 1048576,
+            'gemini-2.5-pro': 1048576,
+            'gemini-2.0-flash': 1048576,
+            'gpt-4.1': 1047576,
+            'gpt-4.1-mini': 1047576,
+            'o4-mini': 200000,
+            'claude-sonnet-4-20250514': 200000,
+            'claude-3-7-sonnet-latest': 200000,
+            'claude-3-5-haiku-latest': 200000,
+            'deepseek/deepseek-chat-v3-0324': 128000,
+            'anthropic/claude-sonnet-4': 200000,
+            'google/gemini-2.5-flash': 1048576,
+            'openai/gpt-4.1-mini': 1047576
+        };
+
+        function getClientContextWindow(provider, model) {
+            const rawModel = String(model || '').trim();
+            const prov = String(provider || '').trim().toLowerCase();
+            const cleanModel = (rawModel.indexOf(':') !== -1 && prov !== 'ollama')
+                ? rawModel.slice(rawModel.indexOf(':') + 1).trim()
+                : rawModel;
+            if (cleanModel && CLIENT_MODEL_CONTEXT_WINDOWS[cleanModel] !== undefined) {
+                return CLIENT_MODEL_CONTEXT_WINDOWS[cleanModel];
+            }
+            if (rawModel && CLIENT_MODEL_CONTEXT_WINDOWS[rawModel] !== undefined) {
+                return CLIENT_MODEL_CONTEXT_WINDOWS[rawModel];
+            }
+            if (prov === 'ollama' || (!prov && rawModel.indexOf(':') !== -1)) {
+                return configuredContextWindow || 4096;
+            }
+            if (prov === 'deepseek' || cleanModel.toLowerCase().indexOf('deepseek-') === 0) {
+                return 1000000;
+            }
+            if (prov === 'gemini' || cleanModel.toLowerCase().indexOf('gemini-') === 0) {
+                return 1048576;
+            }
+            return 1000000;
+        }
+
+        function setContextIndicator(inputTokens, contextWindow, usagePct, level) {
+            if (!contextIndicator) return;
+            const pct = Number.isFinite(usagePct) ? usagePct : 0;
+            const clampedPct = Math.max(0, Math.min(100, pct));
+            const normLevel = level || (pct >= 90 ? 'critical' : (pct >= 75 ? 'warning' : ''));
+            contextIndicator.style.display = 'inline-flex';
+            contextIndicator.innerText = 'Ctx ' + clampedPct + '%';
+            contextIndicator.className = 'usage-pill context-pill' + (normLevel ? ' ' + normLevel : '');
+            contextIndicator.title = 'Context: ' + Number(inputTokens || 0).toLocaleString() + ' / ' + Number(contextWindow || 0).toLocaleString() + ' tokens (' + pct + '%)';
+        }
+
+        function showContextWarning(warning) {
+            if (!warning) return;
+            const level = warning.level === 'critical' ? 'critical' : 'warning';
+            const inputTokens = Number(warning.input_tokens || 0);
+            const ctxWindow = Number(warning.context_window || getClientContextWindow(activeContextProvider, warning.model || activeContextModel));
+            const usagePct = warning.usage_pct !== undefined
+                ? Number(warning.usage_pct)
+                : (ctxWindow > 0 ? Math.round((inputTokens / ctxWindow) * 1000) / 10 : 0);
+
+            setContextIndicator(inputTokens, ctxWindow, usagePct, level);
+            lastContextWarningLevel = level;
+
+            if (dismissedContextLevel === 'critical' || (dismissedContextLevel === 'warning' && level === 'warning')) {
+                return;
+            }
+            if (!contextWarningBanner) return;
+
+            contextWarningBanner.className = 'context-warning-banner active ' + level;
+            if (contextWarningTitle) {
+                contextWarningTitle.innerText = level === 'critical' ? 'Context Window Critical' : 'Context Window Warning';
+            }
+            if (contextWarningStats) {
+                contextWarningStats.innerText = usagePct + '% · ' + inputTokens.toLocaleString() + ' / ' + ctxWindow.toLocaleString() + ' tok';
+            }
+            if (contextWarningMsg) {
+                contextWarningMsg.innerText = warning.message || ('Context window ' + usagePct + '% full — start a new conversation to avoid truncation or loops.');
+            }
+        }
+
+        function clearContextWarning() {
+            dismissedContextLevel = null;
+            lastContextWarningLevel = null;
+            hasExplicitContextWarning = false;
+            if (contextWarningBanner) {
+                contextWarningBanner.className = 'context-warning-banner';
+            }
+            if (contextWarningStats) contextWarningStats.innerText = '';
+            if (contextWarningMsg) contextWarningMsg.innerText = '';
+            if (contextIndicator) {
+                contextIndicator.style.display = 'none';
+                contextIndicator.innerText = 'Ctx 0%';
+                contextIndicator.className = 'usage-pill context-pill';
+                contextIndicator.title = 'Estimated context window usage';
+            }
+        }
+
+        function updateContextIndicatorFromUsage(usage, contextWindowOverride, modelName, isSingleTurn) {
+            if (!usage || !usage.input_tokens || usage.input_tokens <= 0) return;
+            if (hasExplicitContextWarning) return;
+            const mod = modelName || activeContextModel;
+            const ctxWin = Number(contextWindowOverride || usage.context_window || getClientContextWindow(activeContextProvider, mod));
+            if (ctxWin <= 0) return;
+            const pct = Math.round((usage.input_tokens / ctxWin) * 1000) / 10;
+            const level = pct >= 90 ? 'critical' : (pct >= 75 ? 'warning' : '');
+            setContextIndicator(usage.input_tokens, ctxWin, pct, level);
+            if ((isSingleTurn || usage.context_window) && pct >= 75) {
+                showContextWarning({
+                    level: level,
+                    input_tokens: usage.input_tokens,
+                    context_window: ctxWin,
+                    usage_pct: pct,
+                    model: mod,
+                    source: isSingleTurn ? 'chat' : 'agent',
+                    message: 'Context window ' + pct + '% full (' + Number(usage.input_tokens).toLocaleString() + ' / ' + ctxWin.toLocaleString() + ' tokens) — start a new conversation to avoid truncation or loops.'
+                });
+            }
+        }
 
         function scrollChatSmart() {
             if (!chatContainer) return;
@@ -1963,9 +2391,25 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
             vscode.postMessage({ type: 'selectModel', model: e.target.value, provider: providerSelector.value });
         });
         newChatBtn.addEventListener('click', () => {
+            clearContextWarning();
             if (isGenerating) vscode.postMessage({ type: 'stopGeneration' });
             vscode.postMessage({ type: 'newChat' });
         });
+        if (dismissContextWarningBtn) {
+            dismissContextWarningBtn.addEventListener('click', () => {
+                dismissedContextLevel = lastContextWarningLevel || 'warning';
+                if (contextWarningBanner) {
+                    contextWarningBanner.className = 'context-warning-banner';
+                }
+            });
+        }
+        if (startNewConvBannerBtn) {
+            startNewConvBannerBtn.addEventListener('click', () => {
+                clearContextWarning();
+                if (isGenerating) vscode.postMessage({ type: 'stopGeneration' });
+                vscode.postMessage({ type: 'newChat' });
+            });
+        }
         clearMemoryBtn.addEventListener('click', () => {
             vscode.postMessage({ type: 'clearMemory' });
         });
@@ -1979,6 +2423,97 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 if (activeSwarmId) vscode.postMessage({ type: 'refreshSwarm', swarmId: activeSwarmId });
             });
         }
+
+        function setSwarmExportStatus(text, kind) {
+            if (!swarmExportStatus) return;
+            swarmExportStatus.innerText = text || '';
+            swarmExportStatus.className = 'swarm-export-status' + (kind ? ' ' + kind : '');
+        }
+
+        function updateExportButtonsState(isExporting) {
+            const disabled = !activeSwarmId || !!isExporting;
+            [
+                exportSwarmJsonBtn,
+                exportSwarmMdBtn,
+                exportSwarmZipBtn,
+                exportBoardJsonBtn,
+                exportBoardMdBtn,
+                exportBoardZipBtn,
+            ].forEach((btn) => {
+                if (btn) btn.disabled = disabled;
+            });
+            document.querySelectorAll('.swarm-export-btn').forEach((btn) => {
+                btn.disabled = disabled;
+            });
+        }
+
+        function getExportFilterMode() {
+            const primaryChecked = Boolean(document.getElementById('exportImportantToggle')?.checked);
+            const boardChecked = Boolean(document.getElementById('exportBoardImportantToggle')?.checked);
+            const drawerChecked = Boolean(document.getElementById('exportDrawerImportantToggle')?.checked);
+            return (primaryChecked || boardChecked || drawerChecked) ? 'important' : 'raw';
+        }
+
+        window.syncImportantFilterToggles = function(checked) {
+            const val = Boolean(checked);
+            if (exportImportantToggle) exportImportantToggle.checked = val;
+            if (exportBoardImportantToggle) exportBoardImportantToggle.checked = val;
+            const drawerToggle = document.getElementById('exportDrawerImportantToggle');
+            if (drawerToggle) drawerToggle.checked = val;
+        };
+
+        if (exportImportantToggle) {
+            exportImportantToggle.addEventListener('change', () => {
+                window.syncImportantFilterToggles(Boolean(exportImportantToggle.checked));
+            });
+        }
+        if (exportBoardImportantToggle) {
+            exportBoardImportantToggle.addEventListener('change', () => {
+                window.syncImportantFilterToggles(Boolean(exportBoardImportantToggle.checked));
+            });
+        }
+
+        window.exportSwarmLogs = function(mode, format, member, filterOverride) {
+            if (!activeSwarmId) {
+                setSwarmExportStatus('No active swarm to export.', 'err');
+                return;
+            }
+            const filterMode = filterOverride === 'important'
+                ? 'important'
+                : (filterOverride === 'raw' ? 'raw' : getExportFilterMode());
+            updateExportButtonsState(true);
+            setSwarmExportStatus(filterMode === 'important' ? 'Exporting important logs...' : 'Exporting logs...', '');
+            vscode.postMessage({
+                type: 'exportSwarmLogs',
+                swarmId: activeSwarmId,
+                mode: mode || 'single',
+                format: format || 'json',
+                member: member || undefined,
+                filter: filterMode,
+            });
+        };
+
+        window.exportSwarmLogsFromBtn = function(btn) {
+            if (!btn) return;
+            const mode = btn.getAttribute('data-mode') || 'single';
+            const format = btn.getAttribute('data-format') || 'json';
+            const member = btn.getAttribute('data-member') || '';
+            const filter = btn.getAttribute('data-filter') || '';
+            window.exportSwarmLogs(mode, format, member, filter || undefined);
+        };
+
+        [
+            [exportSwarmJsonBtn, 'single', 'json'],
+            [exportSwarmMdBtn, 'single', 'markdown'],
+            [exportSwarmZipBtn, 'split', 'json'],
+            [exportBoardJsonBtn, 'single', 'json'],
+            [exportBoardMdBtn, 'single', 'markdown'],
+            [exportBoardZipBtn, 'split', 'json'],
+        ].forEach(([btn, mode, format]) => {
+            if (btn) {
+                btn.addEventListener('click', () => window.exportSwarmLogs(mode, format));
+            }
+        });
 
         function postBoardFromInput() {
             if (!boardInput || !activeSwarmId) return;
@@ -2004,6 +2539,22 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
             });
         }
 
+        function buildDrawerHeaderHtml(titleText, memberName) {
+            const safeMemberAttr = memberName ? ' data-member="' + escapeHtml(memberName) + '"' : '';
+            const memberLabel = memberName ? '@' + escapeHtml(memberName) : 'Logs';
+            const isImportant = getExportFilterMode() === 'important';
+            return '<div class="log-drawer-head">' +
+                '<span>' + titleText + '</span>' +
+                '<div class="log-drawer-actions">' +
+                    '<label class="export-filter-toggle" title="Export only high-signal events"><input id="exportDrawerImportantToggle" type="checkbox"' + (isImportant ? ' checked' : '') + ' onchange="syncImportantFilterToggles(this.checked)" /><span>Important</span></label>' +
+                    '<button type="button" class="export-btn" data-mode="single" data-format="json"' + safeMemberAttr + ' onclick="exportSwarmLogsFromBtn(this)" title="Download ' + memberLabel + ' logs as JSON">&#11015; .json</button>' +
+                    '<button type="button" class="export-btn" data-mode="single" data-format="markdown"' + safeMemberAttr + ' onclick="exportSwarmLogsFromBtn(this)" title="Download ' + memberLabel + ' logs as Markdown">&#11015; .md</button>' +
+                    '<button type="button" class="export-btn" data-mode="split" data-format="json" onclick="exportSwarmLogsFromBtn(this)" title="Download full swarm split ZIP archive">&#11015; Split (.zip)</button>' +
+                    '<button type="button" class="link-btn" onclick="closeLogDrawer()">✕ Close</button>' +
+                '</div>' +
+            '</div>';
+        }
+
         window.inspectWorkerLogs = function(memberName) {
             if (!activeSwarmId) return;
             if (activeLogMember === memberName && swarmLogDrawer && swarmLogDrawer.classList.contains('active') && swarmView.style.display !== 'none') {
@@ -2015,8 +2566,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
             renderRoster();
             if (swarmLogDrawer) {
                 swarmLogDrawer.classList.add('active');
-                swarmLogDrawer.innerHTML = '<div class="log-drawer-head"><span>Loading logs · @' + escapeHtml(memberName) + '...</span>' +
-                    '<button type="button" class="link-btn" onclick="closeLogDrawer()">✕ Close</button></div>';
+                swarmLogDrawer.innerHTML = buildDrawerHeaderHtml('Loading logs · @' + escapeHtml(memberName) + '...', memberName);
                 swarmLogDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
             }
             vscode.postMessage({ type: 'loadWorkerLogs', swarmId: activeSwarmId, member: memberName });
@@ -2202,6 +2752,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                     if (health) {
                         const activeProv = health.active_provider || 'deepseek';
                         const activeMod = health.active_model || health.ollama.active_model;
+                        activeContextProvider = activeProv;
+                        if (activeMod) activeContextModel = activeMod;
                         if (providerSelector) providerSelector.value = activeProv;
 
                         if (health.status === 'healthy') {
@@ -2277,6 +2829,9 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
 
                 case 'settingsLoaded': {
                     const s = message.settings || {};
+                    if (s.activeProvider) activeContextProvider = s.activeProvider;
+                    if (s.defaultModel) activeContextModel = s.defaultModel;
+                    if (s.contextWindow !== undefined) configuredContextWindow = Number(s.contextWindow) || 4096;
                     if (set_backendUrl && s.backendUrl !== undefined) set_backendUrl.value = s.backendUrl;
                     if (set_activeProvider && s.activeProvider !== undefined) set_activeProvider.value = s.activeProvider;
                     if (set_defaultModel && s.defaultModel !== undefined) set_defaultModel.value = s.defaultModel;
@@ -2343,6 +2898,20 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                         usageBadge.innerText = formatUsageSummary(message.usage);
                         usageBadge.title = formatUsageTooltip(message.usage);
                     }
+                    if (message.usage) {
+                        updateContextIndicatorFromUsage(message.usage, message.contextWindow, message.model, message.isSingleTurn);
+                    }
+                    break;
+                }
+
+                case 'contextWarning': {
+                    hasExplicitContextWarning = true;
+                    showContextWarning(message.warning);
+                    break;
+                }
+
+                case 'streamStart': {
+                    hasExplicitContextWarning = false;
                     break;
                 }
 
@@ -2415,6 +2984,7 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 }
 
                 case 'clearMessages': {
+                    clearContextWarning();
                     chatContainer.innerHTML = '';
                     if (welcomeCard) {
                         welcomeCard.style.display = 'flex';
@@ -2430,6 +3000,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                     if (swarmTitleEl) swarmTitleEl.innerText = 'No active swarm';
                     if (swarmStatusBadge) { swarmStatusBadge.innerText = 'idle'; swarmStatusBadge.className = 'state-badge waiting'; }
                     if (swarmLogDrawer) swarmLogDrawer.classList.remove('active');
+                    setSwarmExportStatus('', '');
+                    updateExportButtonsState(false);
                     renderRoster();
                     renderBoard();
                     updateSwarmProgress();
@@ -2471,14 +3043,17 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                     renderRoster();
                     boardMessagesList = message.board || [];
                     renderBoard();
+                    updateExportButtonsState(false);
                     break;
                 }
 
                 case 'workerLogsLoaded': {
                     const logs = message.logs || [];
                     swarmLogDrawer.classList.add('active');
-                    const hdr = '<div class="log-drawer-head"><span>Logs · @' + escapeHtml(message.member || 'all') + ' (' + logs.length + ')</span>' +
-                        '<button type="button" class="link-btn" onclick="closeLogDrawer()">✕ Close</button></div>';
+                    const hdr = buildDrawerHeaderHtml(
+                        'Logs · @' + escapeHtml(message.member || 'all') + ' (' + logs.length + ')',
+                        message.member || ''
+                    );
                     if (!logs.length) {
                         swarmLogDrawer.innerHTML = hdr + '<div style="color:var(--lf-muted);">No logs recorded yet.</div>';
                     } else {
@@ -2487,6 +3062,18 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                     swarmLogDrawer.scrollTop = swarmLogDrawer.scrollHeight;
                     swarmLogDrawer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                     renderRoster();
+                    break;
+                }
+
+                case 'swarmLogsExported': {
+                    updateExportButtonsState(false);
+                    if (message.ok) {
+                        setSwarmExportStatus('Saved ' + (message.filename || 'logs'), 'ok');
+                    } else if (message.cancelled) {
+                        setSwarmExportStatus('Export cancelled.', '');
+                    } else {
+                        setSwarmExportStatus('Export failed: ' + (message.error || 'Unknown error'), 'err');
+                    }
                     break;
                 }
 
@@ -2506,6 +3093,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 }
 
                 case 'streamModelInfo': {
+                    if (message.provider) activeContextProvider = message.provider;
+                    if (message.model) activeContextModel = message.model;
                     if (currentAssistantRow && message.model) {
                         const roleTag = currentAssistantRow.querySelector('.msg-role-tag');
                         if (roleTag && !roleTag.querySelector('.version-tag')) {
@@ -2531,9 +3120,15 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 }
                 return;
             }
+            if (eventType === 'context_warning') {
+                hasExplicitContextWarning = true;
+                showContextWarning(data);
+                return;
+            }
             if (eventType === 'usage' && usageBadge) {
                 usageBadge.innerText = formatUsageSummary(data);
                 usageBadge.title = formatUsageTooltip(data);
+                updateContextIndicatorFromUsage(data, data.context_window, activeContextModel, false);
                 return;
             }
             if (eventType === 'swarm_init') {
@@ -2550,6 +3145,8 @@ export class SidebarViewProvider implements vscode.WebviewViewProvider {
                 if (swarmStepsBox) swarmStepsBox.innerHTML = '';
                 updateSwarmProgress();
                 if (stopSwarmBtn) stopSwarmBtn.style.display = 'inline-flex';
+                setSwarmExportStatus('', '');
+                updateExportButtonsState(false);
                 renderRoster();
                 renderBoard();
                 renderInlineSwarmCard();

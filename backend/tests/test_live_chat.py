@@ -29,3 +29,6 @@ async def test_live_ollama_stream_if_available():
             break
 
     assert len(tokens) > 0, "Expected at least one token from live Ollama model"
+
+
+pytestmark = pytest.mark.live

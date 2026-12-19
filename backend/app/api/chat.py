@@ -1,4 +1,5 @@
 """Streaming chat API endpoints using Server-Sent Events (SSE)."""
+import json
 import logging
 from collections.abc import AsyncIterator
 
@@ -7,8 +8,10 @@ from fastapi.responses import StreamingResponse
 
 from app.config.settings import Settings, get_settings
 from app.llm.ollama_client import OllamaClient, get_ollama_client
+from app.llm.providers import get_model_context_window
 from app.memory.session_manager import SessionManager, get_session_manager
 from app.orchestrator.chat_engine import ChatEngine
+from app.orchestrator.tool_helpers import check_context_warning, estimate_messages_tokens
 from app.schemas.chat import (
     ChatHistoryResponse,
     ChatRequest,
@@ -45,8 +48,31 @@ async def chat_stream(
     session_manager.add_message(session_id, "user", user_prompt)
     cancel_event = session_manager.register_cancel_event(session_id)
     engine = ChatEngine(settings, ollama_client, session_manager)
+    provider_id, target_model = engine.llm.resolve_target(model=payload.model)
+    context_window = get_model_context_window(provider_id, target_model, settings.context_window)
+    input_snapshot = [
+        {"role": "system", "content": payload.system_prompt or ""},
+        *[{"role": m.role, "content": m.content} for m in session_manager.get_messages(session_id)],
+    ]
+    estimated_input_tokens = estimate_messages_tokens(input_snapshot)
 
     async def sse_event_generator() -> AsyncIterator[str]:
+        last_warning_level: str | None = None
+
+        def _maybe_warning(input_tokens: int) -> str | None:
+            nonlocal last_warning_level
+            warn = check_context_warning(
+                input_tokens,
+                context_window,
+                last_level=last_warning_level,
+                model=target_model,
+                source="chat",
+            )
+            if warn is None:
+                return None
+            last_warning_level = warn["level"]
+            return f"event: context_warning\ndata: {json.dumps(warn)}\n\n"
+
         try:
             async for chunk in engine.stream_sse(
                 session_id,
@@ -55,7 +81,29 @@ async def chat_stream(
                 cancel_event=cancel_event,
                 system_prompt=payload.system_prompt,
             ):
-                yield chunk
+                if chunk.startswith("event: start\n"):
+                    yield chunk
+                    warn_sse = _maybe_warning(estimated_input_tokens)
+                    if warn_sse:
+                        yield warn_sse
+                elif chunk.startswith("event: done\n"):
+                    actual_input_tokens = 0
+                    for line in chunk.splitlines():
+                        if line.startswith("data:"):
+                            try:
+                                done_payload = json.loads(line[5:].strip())
+                                actual_input_tokens = int(
+                                    (done_payload.get("usage") or {}).get("input_tokens") or 0
+                                )
+                            except (ValueError, TypeError):
+                                actual_input_tokens = 0
+                            break
+                    warn_sse = _maybe_warning(actual_input_tokens or estimated_input_tokens)
+                    if warn_sse:
+                        yield warn_sse
+                    yield chunk
+                else:
+                    yield chunk
         finally:
             session_manager.unregister_cancel_event(session_id)
 

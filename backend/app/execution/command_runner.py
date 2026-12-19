@@ -16,8 +16,24 @@ from app.security.path_guard import redact_secrets
 
 logger = logging.getLogger(__name__)
 
-MAX_OUTPUT_CHARS = 8000
+MAX_OUTPUT_CHARS = 12000
+HEAD_OUTPUT_CHARS = 2500
+TAIL_OUTPUT_CHARS = 9500
 DEFAULT_COMMAND_TIMEOUT = 60.0
+
+
+def _truncate_head_tail(text: str, label: str = "Output") -> str:
+    """Preserve both command header/context and trailing failure tracebacks/summary."""
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    omitted = len(text) - HEAD_OUTPUT_CHARS - TAIL_OUTPUT_CHARS
+    head = text[:HEAD_OUTPUT_CHARS].rstrip()
+    tail = text[-TAIL_OUTPUT_CHARS:].lstrip()
+    return (
+        f"{head}\n"
+        f"... [{label} truncated: omitted {omitted} chars; showing first {HEAD_OUTPUT_CHARS} and last {TAIL_OUTPUT_CHARS} chars] ...\n"
+        f"{tail}"
+    )
 
 FORBIDDEN_COMMAND_FRAGMENTS = [
     "rm -rf /",
@@ -65,23 +81,53 @@ class CommandRunner:
         workspace_root: Path,
         approval_manager: ApprovalManager | None = None,
         timeout: float = DEFAULT_COMMAND_TIMEOUT,
+        main_workspace_root: Path | None = None,
     ):
         self.workspace_root = workspace_root.resolve()
         self.approval_manager = approval_manager or get_approval_manager()
         self.timeout = timeout
+        self.main_workspace_root: Path | None = (
+            main_workspace_root.resolve()
+            if main_workspace_root is not None
+            else self._infer_main_workspace_root()
+        )
         self._history: list[CommandResult] = []
 
+    def _infer_main_workspace_root(self) -> Path | None:
+        """Infer main workspace root when running inside .localforge/swarms/<id>/<worker>."""
+        parts = self.workspace_root.parts
+        if (
+            len(parts) >= 5
+            and self.workspace_root.parent.parent.name == "swarms"
+            and self.workspace_root.parent.parent.parent.name == ".localforge"
+        ):
+            return self.workspace_root.parents[3]
+        return None
+
     def get_python_executable(self) -> str:
-        """Select active virtual environment python if present in workspace, else current interpreter."""
-        candidates = [
-            self.workspace_root / ".venv" / "Scripts" / "python.exe",
-            self.workspace_root / "venv" / "Scripts" / "python.exe",
-            self.workspace_root / ".venv" / "bin" / "python",
-            self.workspace_root / "venv" / "bin" / "python",
-        ]
-        for cand in candidates:
-            if cand.exists():
-                return str(cand)
+        """Select active virtual environment python if present in workspace or main workspace, else current interpreter."""
+        roots = [self.workspace_root]
+        if self.main_workspace_root is not None and self.main_workspace_root != self.workspace_root:
+            roots.append(self.main_workspace_root)
+
+        venv_rel_paths = (
+            Path(".venv"),
+            Path("venv"),
+            Path("backend") / ".venv",
+            Path("backend") / "venv",
+        )
+        exe_subpaths = (
+            (Path("Scripts") / "python.exe", Path("bin") / "python")
+            if sys.platform == "win32"
+            else (Path("bin") / "python", Path("Scripts") / "python.exe")
+        )
+        for root in roots:
+            for venv_rel in venv_rel_paths:
+                venv_dir = root / venv_rel
+                for exe_sub in exe_subpaths:
+                    cand = venv_dir / exe_sub
+                    if cand.is_file():
+                        return str(cand)
         return sys.executable
 
     def _validate_command_safety(self, command: str):
@@ -95,9 +141,24 @@ class CommandRunner:
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         # Strip known sensitive token env vars from child processes
+        secret_substrings = (
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "AWS_SECRET",
+            "GITHUB_TOKEN",
+        )
+        secret_suffixes = ("_API_KEY", "_SECRET_KEY", "_ACCESS_TOKEN")
+        secret_exact = {"API_KEY", "SECRET_KEY", "ACCESS_TOKEN"}
         for key in list(env.keys()):
             upper = key.upper()
-            if any(secret in upper for secret in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET", "GITHUB_TOKEN"]):
+            if (
+                any(secret in upper for secret in secret_substrings)
+                or upper.endswith(secret_suffixes)
+                or upper in secret_exact
+            ):
                 env.pop(key, None)
         return env
 
@@ -159,14 +220,9 @@ class CommandRunner:
         raw_out = stdout_bytes.decode("utf-8", errors="replace")
         raw_err = stderr_bytes.decode("utf-8", errors="replace")
 
-        # Scrub secrets & cap output size
-        clean_out = redact_secrets(raw_out)
-        clean_err = redact_secrets(raw_err)
-
-        if len(clean_out) > MAX_OUTPUT_CHARS:
-            clean_out = clean_out[:MAX_OUTPUT_CHARS] + "\n... [Output truncated]"
-        if len(clean_err) > MAX_OUTPUT_CHARS:
-            clean_err = clean_err[:MAX_OUTPUT_CHARS] + "\n... [Stderr truncated]"
+        # Scrub secrets & cap output size (preserving head + tail tracebacks/summaries)
+        clean_out = _truncate_head_tail(redact_secrets(raw_out), label="Output")
+        clean_err = _truncate_head_tail(redact_secrets(raw_err), label="Stderr")
 
         res = CommandResult(
             execution_id=exec_id,

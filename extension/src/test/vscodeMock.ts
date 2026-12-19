@@ -12,6 +12,9 @@ export interface MockState {
     warningMessages: string[];
     errorMessages: string[];
     textDocumentProviders: Map<string, any>;
+    saveDialogResult: any | undefined;
+    saveDialogCalls: Array<any>;
+    writtenFiles: Array<{ uri: any; content: Uint8Array }>;
 }
 
 export const mockState: MockState = {
@@ -22,6 +25,9 @@ export const mockState: MockState = {
     warningMessages: [],
     errorMessages: [],
     textDocumentProviders: new Map(),
+    saveDialogResult: undefined,
+    saveDialogCalls: [],
+    writtenFiles: [],
 };
 
 export function resetMockState() {
@@ -32,6 +38,9 @@ export function resetMockState() {
     mockState.warningMessages = [];
     mockState.errorMessages = [];
     mockState.textDocumentProviders.clear();
+    mockState.saveDialogResult = undefined;
+    mockState.saveDialogCalls = [];
+    mockState.writtenFiles = [];
 }
 
 class MockEventEmitter<T> {
@@ -70,6 +79,13 @@ class MockUri {
         return new MockUri('file', '', path, path);
     }
 
+    public static joinPath(base: MockUri, ...pathSegments: string[]): MockUri {
+        const cleanBase = base.path.replace(/\/+$/, '');
+        const cleanSegs = pathSegments.map((s) => s.replace(/^\/+|\/+$/g, '')).filter(Boolean);
+        const joined = [cleanBase, ...cleanSegs].join('/');
+        return new MockUri(base.scheme, base.authority, joined, joined);
+    }
+
     public toString(): string {
         return `${this.scheme}://${this.authority}${this.path}`;
     }
@@ -89,11 +105,20 @@ export const vscodeMock = {
             mockState.textDocumentProviders.set(scheme, provider);
             return { dispose: () => {} };
         },
+        fs: {
+            writeFile: async (uri: any, content: Uint8Array) => {
+                mockState.writtenFiles.push({ uri, content });
+            },
+        },
     },
     window: {
         registerWebviewViewProvider: (viewId: string, provider: any) => {
             mockState.registeredProviders.push({ viewId, provider });
             return { dispose: () => {} };
+        },
+        showSaveDialog: async (options?: any) => {
+            mockState.saveDialogCalls.push(options);
+            return mockState.saveDialogResult;
         },
         showInformationMessage: (msg: string) => {
             mockState.infoMessages.push(msg);

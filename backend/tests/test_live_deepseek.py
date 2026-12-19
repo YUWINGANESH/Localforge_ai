@@ -153,3 +153,6 @@ async def test_live_deepseek_swarm_e2e(tmp_path: Path):
     assert any(m["is_done"] for m in board_msgs)
 
     store.close()
+
+
+pytestmark = pytest.mark.live

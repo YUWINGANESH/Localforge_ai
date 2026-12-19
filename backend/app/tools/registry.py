@@ -1,6 +1,7 @@
 """Extensible agent tool registry implementing all 18 core file, dev, and git tools."""
 import asyncio
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -13,7 +14,14 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.context.file_reader import FileAccessError, SafeFileReader, SecurityPathViolationError
-from app.context.scanner import DEFAULT_IGNORE_DIRS, DEFAULT_IGNORE_EXTENSIONS, WorkspaceScanner
+from app.context.outline import extract_file_outline, format_outline, resolve_symbol_range
+from app.context.scanner import (
+    DEFAULT_IGNORE_DIRS,
+    DEFAULT_IGNORE_EXTENSIONS,
+    WorkspaceScanner,
+    is_ignored_rel_path,
+    is_link_or_junction,
+)
 from app.context.search import CodeSearchEngine
 from app.execution.command_runner import CommandRunner
 from app.schemas.approval import ApprovalRequest, OperationType
@@ -24,6 +32,38 @@ from app.tools.error_inspector import inspect_error_trace
 from app.tools.file_ops import FileTools
 
 logger = logging.getLogger(__name__)
+
+CACHED_READ_TOOLS = frozenset({
+    "read_file",
+    "read_file_outline",
+    "read_symbol",
+    "read_files",
+    "list_files",
+    "search_files",
+    "search_code",
+    "inspect_project",
+    "detect_dependencies",
+})
+MAX_BATCH_READ_FILES = 8
+MAX_BATCH_READ_CHARS = 14_000
+CACHE_INVALIDATING_TOOLS = frozenset({
+    "create_file",
+    "write_file",
+    "append_file",
+    "edit_file",
+    "delete_file",
+    "run_python_file",
+    "run_tests",
+    "run_checks",
+    "install_dependencies",
+})
+PATH_SCOPED_INVALIDATING_TOOLS = frozenset({
+    "create_file",
+    "write_file",
+    "append_file",
+    "edit_file",
+    "delete_file",
+})
 
 
 class ToolResult(BaseModel):
@@ -45,6 +85,7 @@ class ToolDefinition:
     required: list[str]
     requires_approval: bool
     handler: Callable[[dict[str, Any]], Awaitable[ToolResult]]
+    parameter_schemas: dict[str, dict[str, Any]] | None = None
 
 
 class ToolRegistry:
@@ -61,21 +102,50 @@ class ToolRegistry:
         approval_mode: ApprovalMode | None = None,
         *,
         isolated_workspace: bool = False,
+        read_cache: dict[str, str] | None = None,
+        main_workspace_root: Path | None = None,
+        read_file_window_lines: int = 250,
     ):
         self.workspace_root = workspace_root.resolve()
         self.approval_manager = approval_manager or get_approval_manager()
         self.approval_mode = resolve_approval_mode(approval_mode, auto_approve=auto_approve, fallback_mode="manual")
         self.auto_approve = self.approval_mode == "turbo"
         self.isolated_workspace = isolated_workspace
+        self.read_cache: dict[str, str] = read_cache if read_cache is not None else {}
+        self.read_file_window_lines = max(1, int(read_file_window_lines))
+        self._main_workspace_root: Path | None = (
+            main_workspace_root.resolve()
+            if main_workspace_root is not None
+            else (self._infer_main_workspace_root() if isolated_workspace else None)
+        )
 
         self.scanner = WorkspaceScanner(self.workspace_root)
         self.search_engine = CodeSearchEngine(self.workspace_root)
         self.file_reader = SafeFileReader(self.workspace_root)
         self.file_tools = FileTools(self.workspace_root, self.approval_manager)
-        self.command_runner = CommandRunner(self.workspace_root, self.approval_manager)
+        cmd_runner_sig = inspect.signature(CommandRunner.__init__)
+        if "main_workspace_root" in cmd_runner_sig.parameters:
+            self.command_runner = CommandRunner(
+                self.workspace_root,
+                self.approval_manager,
+                main_workspace_root=self._main_workspace_root,
+            )
+        else:
+            self.command_runner = CommandRunner(self.workspace_root, self.approval_manager)
 
         self._tools: dict[str, ToolDefinition] = {}
         self._register_all_tools()
+
+    def _infer_main_workspace_root(self) -> Path | None:
+        """Infer main workspace root when running inside .localforge/swarms/<id>/<worker>."""
+        parts = self.workspace_root.parts
+        if (
+            len(parts) >= 5
+            and self.workspace_root.parent.parent.name == "swarms"
+            and self.workspace_root.parent.parent.parent.name == ".localforge"
+        ):
+            return self.workspace_root.parents[3]
+        return None
 
     def _requires_approval(
         self,
@@ -127,6 +197,43 @@ class ToolRegistry:
             required=["path"],
             requires_approval=False,
             handler=self._tool_read_file,
+        ))
+        self.register(ToolDefinition(
+            name="read_file_outline",
+            description="Extract a compact AST/regex symbol outline (classes, functions, methods, constants with line numbers) without reading full file text.",
+            parameters={"path": "Relative file path"},
+            required=["path"],
+            requires_approval=False,
+            handler=self._tool_read_file_outline,
+        ))
+        self.register(ToolDefinition(
+            name="read_symbol",
+            description="Read the exact line range of a named class, function, method (Class.method), or constant.",
+            parameters={
+                "path": "Relative file path",
+                "symbol": "Symbol name (e.g. 'my_func' or 'MyClass.method')",
+                "context_lines": "Extra surrounding lines before/after symbol (default 2)",
+            },
+            required=["path", "symbol"],
+            requires_approval=False,
+            handler=self._tool_read_symbol,
+        ))
+        self.register(ToolDefinition(
+            name="read_files",
+            description="Batch-read up to 8 workspace files (or {path, start_line, end_line} ranges) in a single call.",
+            parameters={
+                "paths": "List of relative file paths (max 8) or objects {path, start_line, end_line}",
+            },
+            required=["paths"],
+            requires_approval=False,
+            handler=self._tool_read_files,
+            parameter_schemas={
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of up to 8 relative file paths",
+                }
+            },
         ))
         self.register(ToolDefinition(
             name="create_file",
@@ -276,7 +383,7 @@ class ToolRegistry:
         return "\n".join(lines)
 
     # Arguments that are numeric rather than text.
-    INTEGER_ARGS = {"max_files", "start_line", "end_line", "limit"}
+    INTEGER_ARGS = {"max_files", "start_line", "end_line", "limit", "context_lines"}
 
     def get_ollama_tools(self, names: list[str] | None = None) -> list[dict[str, Any]]:
         """
@@ -290,13 +397,17 @@ class ToolRegistry:
             if names is not None and name not in names:
                 continue
 
-            properties = {
-                param: {
-                    "type": "integer" if param in self.INTEGER_ARGS else "string",
-                    "description": description,
-                }
-                for param, description in tool.parameters.items()
-            }
+            properties: dict[str, Any] = {}
+            for param, description in tool.parameters.items():
+                if tool.parameter_schemas and param in tool.parameter_schemas:
+                    prop = dict(tool.parameter_schemas[param])
+                    prop.setdefault("description", description)
+                else:
+                    prop = {
+                        "type": "integer" if param in self.INTEGER_ARGS else "string",
+                        "description": description,
+                    }
+                properties[param] = prop
             parameters: dict[str, Any] = {"type": "object", "properties": properties}
             if tool.required:
                 parameters["required"] = list(tool.required)
@@ -359,6 +470,29 @@ class ToolRegistry:
                 error=f"Missing required argument(s) for '{tool_name}': {', '.join(missing)}. Expected parameters: {tool.parameters}",
             )
 
+        # Recovery: If LLM calls create_file on an existing regular file, route to write_file
+        if tool_name == "create_file" and args.get("content") is not None and args.get("path"):
+            try:
+                target = resolve_safe_workspace_path(self.workspace_root, str(args["path"]))
+            except (PathSecurityError, SecurityPathViolationError) as sec_err:
+                return ToolResult(
+                    success=False,
+                    tool_name=tool_name,
+                    output="",
+                    error=str(sec_err),
+                )
+            if target.is_file():
+                tool_name = "write_file"
+                tool = self._tools["write_file"]
+
+        cache_key = self._build_read_cache_key(tool_name, args)
+        if cache_key is not None and cache_key in self.read_cache:
+            return ToolResult(
+                success=True,
+                tool_name=tool_name,
+                output=f"[cached]\n{self.read_cache[cache_key]}",
+            )
+
         try:
             result = await tool.handler(args)
 
@@ -372,6 +506,9 @@ class ToolRegistry:
                     timeout=300.0,
                     cancel_event=cancel_event,
                 )
+                if decision.success and tool_name in CACHE_INVALIDATING_TOOLS:
+                    mutated_path = str(args.get("path") or "") if tool_name in PATH_SCOPED_INVALIDATING_TOOLS else None
+                    self.invalidate_read_cache(mutated_path)
                 return ToolResult(
                     success=decision.success,
                     tool_name=tool_name,
@@ -380,6 +517,21 @@ class ToolRegistry:
                     approval_request=decision.approval_request,
                     error=None if decision.success else decision.message,
                 )
+
+            if tool_name in CACHE_INVALIDATING_TOOLS:
+                if tool_name not in PATH_SCOPED_INVALIDATING_TOOLS or result.success:
+                    mutated_path = str(args.get("path") or "") if tool_name in PATH_SCOPED_INVALIDATING_TOOLS else None
+                    self.invalidate_read_cache(mutated_path)
+            elif cache_key is not None and result.success:
+                self.read_cache[cache_key] = result.output
+                if tool_name == "read_file" and not args.get("start_line") and not args.get("end_line"):
+                    m_span = re.match(r"^File:\s+.+?\s+\(Lines\s+(\d+)-(\d+)\s+of\s+(\d+)\)", result.output)
+                    if m_span:
+                        s_line, e_line, tot_lines = int(m_span.group(1)), int(m_span.group(2)), int(m_span.group(3))
+                        if e_line < tot_lines:
+                            rel = self._canonical_rel_path(str(args.get("path", "")))
+                            if rel:
+                                self.read_cache[f"{self.workspace_root}|read_file|{rel}|{s_line}|{e_line}"] = result.output
 
             return result
         except (PathSecurityError, SecurityPathViolationError) as sec_err:
@@ -419,6 +571,121 @@ class ToolRegistry:
                     break
         return args
 
+    def _canonical_rel_path(self, raw_path: str) -> str:
+        cleaned = str(raw_path or "").strip()
+        if not cleaned:
+            return ""
+        try:
+            resolved = resolve_safe_workspace_path(self.workspace_root, cleaned)
+            return resolved.relative_to(self.workspace_root).as_posix()
+        except Exception:
+            return cleaned.replace("\\", "/").lstrip("./")
+
+    def _parse_read_files_items(self, raw_paths: Any) -> list[tuple[str, int | None, int | None]] | None:
+        items_raw = raw_paths
+        if isinstance(items_raw, str):
+            stripped = items_raw.strip()
+            if stripped.startswith("["):
+                try:
+                    items_raw = json.loads(stripped)
+                except json.JSONDecodeError:
+                    return None
+            else:
+                return None
+        if not isinstance(items_raw, list) or not items_raw:
+            return None
+
+        parsed: list[tuple[str, int | None, int | None]] = []
+        for entry in items_raw[:MAX_BATCH_READ_FILES]:
+            if isinstance(entry, str):
+                p = entry.strip()
+                if p:
+                    parsed.append((p, None, None))
+            elif isinstance(entry, dict):
+                p = str(entry.get("path") or entry.get("file_path") or "").strip()
+                if not p:
+                    continue
+                s = int(entry["start_line"]) if entry.get("start_line") else None
+                e = int(entry["end_line"]) if entry.get("end_line") else None
+                parsed.append((p, s, e))
+        return parsed or None
+
+    def _build_read_cache_key(self, tool_name: str, args: dict[str, Any]) -> str | None:
+        if tool_name not in CACHED_READ_TOOLS:
+            return None
+        ws = str(self.workspace_root)
+        try:
+            if tool_name == "read_file":
+                rel = self._canonical_rel_path(str(args.get("path", "")))
+                start_line = int(args["start_line"]) if args.get("start_line") else None
+                end_line = int(args["end_line"]) if args.get("end_line") else None
+                return f"{ws}|read_file|{rel}|{start_line}|{end_line}"
+            if tool_name == "read_file_outline":
+                rel = self._canonical_rel_path(str(args.get("path", "")))
+                return f"{ws}|read_file_outline|{rel}"
+            if tool_name == "read_symbol":
+                rel = self._canonical_rel_path(str(args.get("path", "")))
+                sym = str(args.get("symbol", "")).strip()
+                ctx = int(args.get("context_lines", 2))
+                return f"{ws}|read_symbol|{rel}|{sym}|{ctx}"
+            if tool_name == "read_files":
+                items = self._parse_read_files_items(args.get("paths"))
+                if not items:
+                    return None
+                canon = [[self._canonical_rel_path(p), s, e] for p, s, e in items]
+                return f"{ws}|read_files|{json.dumps(canon, separators=(',', ':'))}"
+            if tool_name == "list_files":
+                rel_dir = str(args.get("directory", ".")).strip() or "."
+                if rel_dir in {".", "./", ".\\"}:
+                    rel_dir = "."
+                else:
+                    rel_dir = self._canonical_rel_path(rel_dir) or rel_dir
+                max_files = int(args.get("max_files", 60))
+                return f"{ws}|list_files|{rel_dir}|{max_files}"
+            if tool_name == "search_files":
+                return f"{ws}|search_files|{args.get('pattern', '')}"
+            if tool_name == "search_code":
+                search_type = str(args.get("search_type", "text"))
+                return f"{ws}|search_code|{search_type}|{args.get('query', '')}"
+            if tool_name == "inspect_project":
+                return f"{ws}|inspect_project"
+            if tool_name == "detect_dependencies":
+                return f"{ws}|detect_dependencies"
+        except (TypeError, ValueError):
+            return None
+        return None
+
+    def invalidate_read_cache(self, path: str | None = None) -> None:
+        """Invalidate cached workspace reads (full clear or path-scoped + directory/search entries)."""
+        if not path:
+            self.read_cache.clear()
+            return
+        rel = self._canonical_rel_path(path)
+        if not rel:
+            self.read_cache.clear()
+            return
+        ws = str(self.workspace_root)
+        read_prefix = f"{ws}|read_file|"
+        outline_prefix = f"{ws}|read_file_outline|"
+        symbol_prefix = f"{ws}|read_symbol|"
+        batch_prefix = f"{ws}|read_files|"
+        path_scoped_prefixes = (read_prefix, outline_prefix, symbol_prefix)
+        target_prefixes = (
+            f"{read_prefix}{rel}|",
+            f"{outline_prefix}{rel}",
+            f"{symbol_prefix}{rel}|",
+        )
+        for key in list(self.read_cache.keys()):
+            if key.startswith(batch_prefix):
+                if f'"{rel}"' in key:
+                    self.read_cache.pop(key, None)
+            elif not key.startswith(path_scoped_prefixes):
+                self.read_cache.pop(key, None)
+            elif any(key.startswith(tp) for tp in target_prefixes):
+                if key.startswith(f"{outline_prefix}{rel}") and key != f"{outline_prefix}{rel}":
+                    continue
+                self.read_cache.pop(key, None)
+
     # ---------------- Tool Handler Implementations ----------------
 
     async def _tool_list_files(self, args: dict[str, Any]) -> ToolResult:
@@ -426,18 +693,48 @@ class ToolRegistry:
         max_files = int(args.get("max_files", 60))
 
         target_dir = resolve_safe_workspace_path(self.workspace_root, rel_dir)
+        rel_dir_norm = target_dir.relative_to(self.workspace_root).as_posix()
+        if rel_dir_norm != "." and is_ignored_rel_path(rel_dir_norm, DEFAULT_IGNORE_DIRS):
+            return ToolResult(
+                success=True,
+                tool_name="list_files",
+                output="(Directory is ignored by workspace policy)",
+            )
         if not target_dir.exists() or not target_dir.is_dir():
             return ToolResult(success=False, tool_name="list_files", output="", error=f"Directory not found: {rel_dir}")
+        if is_link_or_junction(target_dir):
+            return ToolResult(
+                success=True,
+                tool_name="list_files",
+                output="(Directory is ignored by workspace policy)",
+            )
 
         collected = []
         for root, dirs, files in os.walk(target_dir):
-            dirs[:] = [d for d in dirs if d not in DEFAULT_IGNORE_DIRS and not d.startswith(".git")]
-            for file in files:
+            root_path = Path(root)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if d not in DEFAULT_IGNORE_DIRS
+                and not d.startswith(".git")
+                and not is_link_or_junction(root_path / d)
+            )
+            if root_path != self.workspace_root:
+                rel_root = root_path.relative_to(self.workspace_root).as_posix()
+                if is_ignored_rel_path(rel_root, DEFAULT_IGNORE_DIRS):
+                    dirs[:] = []
+                    continue
+            for file in sorted(files):
                 ext = os.path.splitext(file)[1].lower()
                 if ext in DEFAULT_IGNORE_EXTENSIONS:
                     continue
-                p = Path(root) / file
-                collected.append(p.relative_to(self.workspace_root).as_posix())
+                p = root_path / file
+                if is_link_or_junction(p):
+                    continue
+                rel_file = p.relative_to(self.workspace_root).as_posix()
+                if is_ignored_rel_path(rel_file, DEFAULT_IGNORE_DIRS):
+                    continue
+                collected.append(rel_file)
                 if len(collected) >= max_files:
                     break
             if len(collected) >= max_files:
@@ -469,10 +766,142 @@ class ToolRegistry:
             start_line = int(args["start_line"]) if args.get("start_line") else None
             end_line = int(args["end_line"]) if args.get("end_line") else None
             res = self.file_reader.read_file(str(args["path"]), start_line=start_line, end_line=end_line)
+            window = self.read_file_window_lines
+            if start_line is None and end_line is None and res.total_lines > window:
+                res = self.file_reader.read_file(str(args["path"]), start_line=1, end_line=window)
+                footer = (
+                    f"\n... [Showing lines 1-{window} of {res.total_lines}. "
+                    f"Call read_file(path='{res.relative_path}', start_line={window + 1}, end_line={window * 2}) to read more.]"
+                )
+            else:
+                footer = ""
+            if start_line is None and end_line is None and res.total_lines > 250:
+                symbols = extract_file_outline(Path(res.path))
+                outline_txt = format_outline(res.relative_path, res.total_lines, symbols)
+                if outline_txt:
+                    footer = f"{footer}\n\n{outline_txt}"
             header = f"File: {res.relative_path} (Lines {res.start_line}-{res.end_line} of {res.total_lines})\n"
-            return ToolResult(success=True, tool_name="read_file", output=header + res.content)
+            return ToolResult(success=True, tool_name="read_file", output=header + res.content + footer)
         except (FileNotFoundError, FileAccessError) as exc:
             return ToolResult(success=False, tool_name="read_file", output="", error=str(exc))
+
+    async def _tool_read_file_outline(self, args: dict[str, Any]) -> ToolResult:
+        try:
+            res = self.file_reader.read_file(str(args["path"]))
+            symbols = extract_file_outline(Path(res.path), text=res.content)
+            outline_txt = format_outline(res.relative_path, res.total_lines, symbols)
+            if not outline_txt:
+                outline_txt = (
+                    f"[SYMBOL OUTLINE] ({res.relative_path}, {res.total_lines} lines)\n"
+                    "(No symbols found; use read_file with start_line/end_line.)"
+                )
+            return ToolResult(success=True, tool_name="read_file_outline", output=outline_txt)
+        except (FileNotFoundError, FileAccessError) as exc:
+            return ToolResult(success=False, tool_name="read_file_outline", output="", error=str(exc))
+
+    async def _tool_read_symbol(self, args: dict[str, Any]) -> ToolResult:
+        try:
+            path_arg = str(args["path"])
+            sym_arg = str(args["symbol"]).strip()
+            context_lines = max(0, min(20, int(args.get("context_lines", 2))))
+            full_res = self.file_reader.read_file(path_arg)
+            span = resolve_symbol_range(Path(full_res.path), sym_arg, text=full_res.content)
+            if span is None:
+                return ToolResult(
+                    success=False,
+                    tool_name="read_symbol",
+                    output="",
+                    error=(
+                        f"Symbol '{sym_arg}' not found in '{full_res.relative_path}'. "
+                        f"Call read_file_outline(path='{full_res.relative_path}') to list available symbols."
+                    ),
+                )
+            s_line = max(1, span[0] - context_lines)
+            e_line = min(full_res.total_lines, span[1] + context_lines)
+            res = self.file_reader.read_file(path_arg, start_line=s_line, end_line=e_line)
+            header = (
+                f"File: {res.relative_path} "
+                f"(Symbol '{sym_arg}', Lines {res.start_line}-{res.end_line} of {res.total_lines})\n"
+            )
+            return ToolResult(success=True, tool_name="read_symbol", output=header + res.content)
+        except (FileNotFoundError, FileAccessError, TypeError, ValueError) as exc:
+            return ToolResult(success=False, tool_name="read_symbol", output="", error=str(exc))
+
+    async def _tool_read_files(self, args: dict[str, Any]) -> ToolResult:
+        items = self._parse_read_files_items(args.get("paths"))
+        if not items:
+            return ToolResult(
+                success=False,
+                tool_name="read_files",
+                output="",
+                error="'paths' must be a non-empty list of file paths (or {path, start_line, end_line} objects).",
+            )
+
+        sections: list[str] = []
+        used_chars = 0
+        any_success = False
+        first_error = ""
+
+        for idx, (item_path, s_line, e_line) in enumerate(items):
+            if used_chars >= MAX_BATCH_READ_CHARS:
+                remaining = [p for p, _, _ in items[idx:]]
+                sections.append(
+                    f"... [Batch char cap ({MAX_BATCH_READ_CHARS}) reached; omitted: {', '.join(remaining)}]"
+                )
+                break
+            try:
+                res = self.file_reader.read_file(item_path, start_line=s_line, end_line=e_line)
+                footer = ""
+                if s_line is None and e_line is None and res.total_lines > 250:
+                    preview_end = min(120, self.read_file_window_lines)
+                    res = self.file_reader.read_file(item_path, start_line=1, end_line=preview_end)
+                    footer = f"\n... [Showing lines 1-{preview_end} of {res.total_lines}]"
+                    symbols = extract_file_outline(Path(res.path))
+                    outline_txt = format_outline(res.relative_path, res.total_lines, symbols)
+                    if outline_txt:
+                        footer = f"{footer}\n{outline_txt}"
+                section = (
+                    f"=== File: {res.relative_path} (Lines {res.start_line}-{res.end_line} of {res.total_lines}) ===\n"
+                    f"{res.content}{footer}"
+                )
+                any_success = True
+            except (FileNotFoundError, FileAccessError, PathSecurityError, SecurityPathViolationError) as exc:
+                section = f"=== File: {item_path} (ERROR) ===\n{exc}"
+                if not first_error:
+                    first_error = str(exc)
+
+            join_cost = 2 if sections else 0
+            remaining_chars = MAX_BATCH_READ_CHARS - used_chars - join_cost
+            if remaining_chars <= 0:
+                remaining = [p for p, _, _ in items[idx:]]
+                sections.append(
+                    f"... [Batch char cap ({MAX_BATCH_READ_CHARS}) reached; omitted: {', '.join(remaining)}]"
+                )
+                break
+            if len(section) > remaining_chars:
+                if remaining_chars > 200:
+                    trunc_note = f"\n... [Truncated to fit {MAX_BATCH_READ_CHARS} char batch cap]"
+                    section = section[: remaining_chars - len(trunc_note)].rstrip() + trunc_note
+                    sections.append(section)
+                    used_chars += join_cost + len(section)
+                remaining = [p for p, _, _ in items[idx + 1 :]]
+                if remaining:
+                    sections.append(
+                        f"... [Batch char cap ({MAX_BATCH_READ_CHARS}) reached; omitted: {', '.join(remaining)}]"
+                    )
+                break
+
+            sections.append(section)
+            used_chars += join_cost + len(section)
+
+        if not any_success:
+            return ToolResult(
+                success=False,
+                tool_name="read_files",
+                output="",
+                error=first_error or "Failed to read requested files.",
+            )
+        return ToolResult(success=True, tool_name="read_files", output="\n\n".join(sections))
 
     async def _tool_create_file(self, args: dict[str, Any]) -> ToolResult:
         rel_path = str(args["path"])
@@ -577,7 +1006,21 @@ class ToolRegistry:
         rel = resolved.relative_to(self.workspace_root).as_posix()
         py_exe = self.command_runner.get_python_executable()
         extra_args = str(args.get("args", "")).strip()
-        cmd = f'"{py_exe}" "{rel}" {extra_args}'.strip()
+        base_cmd = f'"{py_exe}" "{rel}" {extra_args}'.strip()
+
+        backend_dir = self.workspace_root / "backend"
+        if (backend_dir / "app").is_dir() or rel.startswith("backend/"):
+            pp_entries = [str(backend_dir), str(self.workspace_root)]
+            existing_pp = os.environ.get("PYTHONPATH", "").strip()
+            if existing_pp:
+                pp_entries.append(existing_pp)
+            pp_val = os.pathsep.join(pp_entries)
+            if os.name == "nt":
+                cmd = f'set "PYTHONPATH={pp_val}" && {base_cmd}'
+            else:
+                cmd = f'PYTHONPATH="{pp_val}" {base_cmd}'
+        else:
+            cmd = base_cmd
 
         op_res, _ = await self.command_runner.propose_command(
             command=cmd,
@@ -655,13 +1098,87 @@ class ToolRegistry:
         py_exe = self.command_runner.get_python_executable()
 
         if tool_kind == "ruff":
+            if resolved.is_file() and resolved.suffix.lower() not in {".py", ".pyi"}:
+                return ToolResult(
+                    success=False,
+                    tool_name="run_checks",
+                    output="",
+                    error=f"ruff only checks .py/.pyi files or Python directories (got '{rel}').",
+                )
             cmd = f'"{py_exe}" -m ruff check "{rel}"'
         elif tool_kind == "pytest":
             cmd = f'"{py_exe}" -m pytest "{rel}" -q'
         elif tool_kind == "py_compile":
-            cmd = f'"{py_exe}" -m py_compile "{rel}"'
+            if resolved.is_dir():
+                cmd = f'"{py_exe}" -m compileall -q "{rel}"'
+            elif resolved.is_file() and resolved.suffix.lower() != ".py":
+                return ToolResult(
+                    success=False,
+                    tool_name="run_checks",
+                    output="",
+                    error=f"py_compile only checks .py files or Python directories (got '{rel}').",
+                )
+            else:
+                cmd = f'"{py_exe}" -m py_compile "{rel}"'
         elif tool_kind == "tsc":
-            cmd = "npx tsc --noEmit"
+            tsconfig_dir = resolved if resolved.is_dir() else resolved.parent
+            if not (tsconfig_dir / "tsconfig.json").exists():
+                probe = tsconfig_dir
+                found_cfg_dir: Path | None = None
+                while True:
+                    if (probe / "tsconfig.json").exists():
+                        found_cfg_dir = probe
+                        break
+                    if probe == self.workspace_root or probe.parent == probe:
+                        break
+                    probe = probe.parent
+                if found_cfg_dir is not None:
+                    tsconfig_dir = found_cfg_dir
+                elif (self.workspace_root / "frontend" / "tsconfig.json").exists():
+                    tsconfig_dir = self.workspace_root / "frontend"
+
+            tsc_rel_dir = (
+                tsconfig_dir.relative_to(self.workspace_root).as_posix()
+                if tsconfig_dir != self.workspace_root
+                else "."
+            )
+            tsconfig_flag = f'-p "{tsc_rel_dir}/tsconfig.json"' if tsc_rel_dir != "." else ""
+
+            search_dirs: list[Path] = []
+            cur = tsconfig_dir
+            while True:
+                search_dirs.append(cur)
+                if cur == self.workspace_root or cur.parent == cur:
+                    break
+                cur = cur.parent
+
+            if self._main_workspace_root is not None:
+                for d in list(search_dirs):
+                    try:
+                        rel_d = d.relative_to(self.workspace_root)
+                    except ValueError:
+                        continue
+                    main_cand = self._main_workspace_root if str(rel_d) == "." else self._main_workspace_root / rel_d
+                    if main_cand not in search_dirs:
+                        search_dirs.append(main_cand)
+
+            bin_names = ("tsc.cmd", "tsc") if os.name == "nt" else ("tsc", "tsc.cmd")
+            tsc_bin: str | None = None
+            for cand_dir in search_dirs:
+                for bname in bin_names:
+                    cand = cand_dir / "node_modules" / ".bin" / bname
+                    if cand.exists():
+                        if cand.is_relative_to(self.workspace_root):
+                            tsc_bin = f'"{cand.relative_to(self.workspace_root).as_posix()}"'
+                        else:
+                            tsc_bin = f'"{cand}"'
+                        break
+                if tsc_bin is not None:
+                    break
+
+            if tsc_bin is None:
+                tsc_bin = "npx --no-install tsc"
+            cmd = f"{tsc_bin} {tsconfig_flag} --noEmit".strip()
         else:
             return ToolResult(
                 success=False,

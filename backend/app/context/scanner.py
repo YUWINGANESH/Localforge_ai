@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_IGNORE_DIRS: set[str] = {
     ".git",
+    ".localforge",
     "node_modules",
     ".venv",
     "venv",
@@ -28,6 +29,42 @@ DEFAULT_IGNORE_DIRS: set[str] = {
     ".next",
     ".nuxt",
 }
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """Return True if path is a symlink or a Windows NTFS reparse point / junction."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            if is_junc(path):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(path)
+        if getattr(st, "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def is_ignored_rel_path(
+    rel_path: str | Path,
+    ignore_dirs: set[str] | frozenset[str] = DEFAULT_IGNORE_DIRS,
+) -> bool:
+    """Return True if any path segment relative to workspace_root is in ignore_dirs or starts with '.git'."""
+    norm = str(rel_path or "").replace("\\", "/").strip()
+    if not norm or norm == ".":
+        return False
+    parts = [part for part in norm.split("/") if part and part != "."]
+    return any(part in ignore_dirs or part.startswith(".git") for part in parts)
+
 
 DEFAULT_IGNORE_EXTENSIONS: set[str] = {
     ".exe",
@@ -161,23 +198,37 @@ class WorkspaceScanner:
 
         # Recursively walk workspace
         for root, dirs, files in os.walk(self.workspace_root):
-            # In-place directory filtering
-            dirs[:] = [d for d in dirs if d not in self.ignore_dirs and not d.startswith(".git")]
+            # In-place deterministic directory filtering (skip ignored & links/junctions)
+            root_path = Path(root)
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if d not in self.ignore_dirs
+                and not d.startswith(".git")
+                and not is_link_or_junction(root_path / d)
+            )
 
             rel_root = os.path.relpath(root, self.workspace_root)
             if rel_root != ".":
+                if is_ignored_rel_path(rel_root, self.ignore_dirs):
+                    dirs[:] = []
+                    continue
                 # Check for test directories
                 dir_name = os.path.basename(root).lower()
                 if dir_name in {"tests", "test", "__tests__", "spec"}:
                     test_dirs.append(rel_root.replace("\\", "/"))
 
-            for file in files:
+            for file in sorted(files):
                 ext = os.path.splitext(file)[1].lower()
                 if ext in self.ignore_extensions:
                     continue
 
-                full_path = Path(root) / file
+                full_path = root_path / file
+                if is_link_or_junction(full_path):
+                    continue
                 rel_path = full_path.relative_to(self.workspace_root).as_posix()
+                if is_ignored_rel_path(rel_path, self.ignore_dirs):
+                    continue
                 all_relative_files.append(rel_path)
 
                 # Track language

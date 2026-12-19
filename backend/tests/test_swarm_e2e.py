@@ -536,7 +536,7 @@ class _GraceAndBudgetRouter(LLMRouter):
             if self.worker_step == 1:
                 await asyncio.sleep(0.15)
             yield StreamDelta(
-                tool_calls=[{"id": f"w_{self.worker_step}", "type": "function", "function": {"name": "list_files", "arguments": {"directory": "."}}}],
+                tool_calls=[{"id": f"w_{self.worker_step}", "type": "function", "function": {"name": "read_file", "arguments": {"path": f"input{self.worker_step}.txt"}}}],
                 usage=usage,
             )
             return
@@ -554,6 +554,8 @@ class _GraceAndBudgetRouter(LLMRouter):
 
 @pytest.mark.asyncio
 async def test_swarm_grace_wait_and_worker_extension(tmp_path: Path):
+    for i in range(1, 5):
+        (tmp_path / f"input{i}.txt").write_text(str(i), encoding="utf-8")
     settings = Settings(workspace_root=str(tmp_path), active_provider="deepseek", active_model="deepseek-chat")
     store = SQLiteStore(tmp_path / "grace.db")
     board = SwarmBoard(store)
@@ -815,6 +817,175 @@ async def test_swarm_guards_ghost_workers_history_and_worker_retry_loops(tmp_pat
     inc_msgs = [m for m in board_msgs if m["sender"] == "looper" and "[incomplete]" in m["content"]]
     assert len(inc_msgs) == 1
     assert inc_msgs[0]["is_done"] is False
+    store.close()
+
+
+def test_auto_step_estimation_and_worker_message_compaction():
+    from app.orchestrator.tool_helpers import compact_worker_messages, estimate_worker_steps
+
+    verifier_steps = estimate_worker_steps(
+        "Run pytest on tests/ and report results.",
+        role="Verifier",
+        workspace_mode="inherit",
+        base_steps=36,
+    )
+    assert verifier_steps <= 24
+
+    heavy_fe_brief = (
+        "Create:\n"
+        "1. frontend/src/main.tsx\n"
+        "2. frontend/src/App.tsx\n"
+        "3. frontend/src/lib/api.ts\n"
+        "4. frontend/src/lib/endpoints.ts\n"
+        "5. frontend/src/components/UploadPanel.tsx\n"
+        "6. frontend/src/components/KpiCards.tsx\n"
+        "7. frontend/src/components/Dashboard.tsx\n"
+    )
+    fe_steps = estimate_worker_steps(heavy_fe_brief, role="Frontend Core Engineer", workspace_mode="branch", base_steps=36)
+    assert fe_steps >= 60
+
+    # Build a 32-message history with assistant(tool_calls) + tool pairs and a board wakeup
+    msgs: list[dict] = [
+        {"role": "system", "content": "You are worker"},
+        {"role": "user", "content": "Initial brief"},
+    ]
+    for i in range(15):
+        if i == 3:
+            msgs.append({"role": "user", "content": "BOARD MESSAGE #2 from @coordinator: finish App.tsx"})
+            msgs.append({"role": "assistant", "content": "Ok", "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "create_file", "arguments": {"path": f"f{i}.tsx", "content": "x"}}}]})
+        else:
+            msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "append_file", "arguments": {"path": f"f{i}.tsx", "content": "y"}}}]})
+        msgs.append({"role": "tool", "tool_call_id": f"tc_{i}", "name": "append_file", "content": "ok"})
+
+    compacted = compact_worker_messages(msgs, max_messages=24, keep_tail=10)
+    assert len(compacted) < len(msgs)
+    assert compacted[0]["role"] == "system"
+    assert compacted[1]["role"] == "user"
+    # No orphaned tool messages: every tool message must follow an assistant(tool_calls) or tool message
+    for idx, m in enumerate(compacted):
+        if m.get("role") == "tool":
+            prev = compacted[idx - 1]
+            assert prev.get("role") == "tool" or (prev.get("role") == "assistant" and prev.get("tool_calls"))
+    joined = "\n".join(str(m.get("content") or "") for m in compacted)
+    assert "COMPACTED WORKER PROGRESS CHECKPOINT" in joined
+    assert "BOARD MESSAGE #2" in joined
+
+
+class _AutoLimitsAndWaitRouter(LLMRouter):
+    """Tests auto-sized swarm_add budgets, swarm_limits, and instant swarm_wait when idle."""
+
+    def __init__(self, settings: Settings):
+        super().__init__(settings=settings)
+        self.coord_step = 0
+        self.observed_max_tokens: list[int | None] = []
+        self.wait_when_idle_obs = ""
+
+    async def stream_events(self, messages, *, tools=None, model=None, provider=None, max_tokens=None, usage_scope="global", **kwargs):
+        sys_msg = str(messages[0].get("content") or "")
+        usage = TokenUsage(input_tokens=30, output_tokens=10, cost_usd=0.0001)
+
+        if "Coordinator of a LocalForge-AI 3.0" in sys_msg:
+            self.coord_step += 1
+            if self.coord_step == 1:
+                yield StreamDelta(
+                    tool_calls=[
+                        {
+                            "id": "al_1",
+                            "type": "function",
+                            "function": {
+                                "name": "swarm_add",
+                                "arguments": {
+                                    "name": "fe-core",
+                                    "role": "Frontend Core",
+                                    "brief": "Create 1. a.tsx 2. b.tsx 3. c.tsx 4. d.tsx 5. e.tsx 6. f.tsx 7. g.tsx",
+                                    "workspace": "inherit",
+                                },
+                            },
+                        },
+                        {
+                            "id": "al_2",
+                            "type": "function",
+                            "function": {
+                                "name": "swarm_limits",
+                                "arguments": {
+                                    "name": "fe-core",
+                                    "max_steps": 58,
+                                    "max_coordinator_steps": 10,
+                                    "output_tokens": 6144,
+                                },
+                            },
+                        },
+                        {"id": "al_3", "type": "function", "function": {"name": "swarm_wait", "arguments": {"require_done": True, "timeout": 10}}},
+                    ],
+                    usage=usage,
+                )
+                return
+            if self.coord_step == 2:
+                # Worker is now waiting/idle; calling swarm_wait(timeout=300) must return immediately without sleeping!
+                yield StreamDelta(
+                    tool_calls=[
+                        {"id": "al_4", "type": "function", "function": {"name": "swarm_wait", "arguments": {"require_done": True, "timeout": 300}}},
+                        {"id": "al_5", "type": "function", "function": {"name": "swarm_status", "arguments": {}}},
+                    ],
+                    usage=usage,
+                )
+                return
+            if self.coord_step == 3:
+                for m in messages:
+                    if m.get("role") == "tool" and m.get("name") == "swarm_wait":
+                        self.wait_when_idle_obs = str(m.get("content") or "")
+                yield StreamDelta(
+                    tool_calls=[{"id": "al_6", "type": "function", "function": {"name": "swarm_kill", "arguments": {"name": "fe-core"}}}],
+                    usage=usage,
+                )
+                return
+            yield StreamDelta(text="Auto-limits and idle wait verified.", usage=usage)
+            return
+
+        self.observed_max_tokens.append(max_tokens)
+        yield StreamDelta(
+            tool_calls=[{"id": "wd", "type": "function", "function": {"name": "post_message", "arguments": {"content": "@coordinator [done] ok"}}}],
+            usage=usage,
+        )
+
+
+@pytest.mark.asyncio
+async def test_coordinator_auto_limits_swarm_limits_and_instant_idle_wait(tmp_path: Path):
+    import time
+
+    settings = Settings(workspace_root=str(tmp_path), active_provider="deepseek", active_model="deepseek-chat", swarm_max_steps_per_worker=36)
+    store = SQLiteStore(tmp_path / "limits.db")
+    board = SwarmBoard(store)
+    router = _AutoLimitsAndWaitRouter(settings)
+    coord = SwarmCoordinator(
+        workspace_root=tmp_path,
+        llm_router=router,
+        settings=settings,
+        store=store,
+        board=board,
+        approval_manager=ApprovalManager(),
+        session_manager=SessionManager(store=store),
+        approval_mode="turbo",
+        max_coordinator_steps=4,
+    )
+
+    t0 = time.monotonic()
+    events = [ev async for ev in coord.run_stream("Test auto limits", session_id="s_lim", swarm_id="sw_lim")]
+    elapsed = time.monotonic() - t0
+
+    assert any("event: done" in e for e in events)
+    # swarm_wait(timeout=300) on idle worker returned immediately, not after 300s!
+    assert elapsed < 5.0
+    assert "No workers are currently active" in router.wait_when_idle_obs
+
+    logs_coord = store.get_swarm_logs("sw_lim", member_name="coordinator")
+    add_res = next(e for e in logs_coord if e["event_type"] == "tool_result" and e["payload"]["tool"] == "swarm_add")
+    add_data = json.loads(add_res["payload"]["output"])
+    assert add_data[0]["max_steps"] >= 60
+
+    lim_res = next(e for e in logs_coord if e["event_type"] == "tool_result" and e["payload"]["tool"] == "swarm_limits")
+    assert '"max_steps": 58' in lim_res["payload"]["output"]
+    assert '"output_tokens": 6144' in lim_res["payload"]["output"]
     store.close()
 
 

@@ -111,6 +111,8 @@ class Settings(BaseSettings):
     swarm_max_steps_per_worker: int = 36
     swarm_max_coordinator_steps: int = 80
     swarm_default_workspace_mode: str = "branch"
+    swarm_read_file_lines: int = 400
+    swarm_coord_landing_reserve_steps: int = 10
 
     # Active Workspace Sandbox
     workspace_root: str | None = None
